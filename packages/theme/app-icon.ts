@@ -9,7 +9,7 @@ const TOP_TIER = 'M12 3L5.5 11.5h13Z'
 const BOTTOM_TIER = 'M12 7.5L3.5 18.5h17Z'
 const TRUNK = 'M10.6 18h2.8v3.2a.9.9 0 0 1-.9.9h-1a.9.9 0 0 1-.9-.9Z'
 
-export const DEFAULT_ACCENT = '#6ccefe'
+export const DEFAULT_ACCENT = '#7bd997'
 
 function mix(color: string, target: string, amount: number) {
   const channel = (hex: string, index: number) =>

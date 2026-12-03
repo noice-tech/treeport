@@ -4,14 +4,14 @@
 <clipPath id="bottom-clip"><path d="M12 7.5L3.5 18.5h17Z" transform="translate(188 196) scale(27)" /></clipPath>
 <filter id="drop" x="-20%" y="-20%" width="140%" height="150%"><feGaussianBlur in="SourceAlpha" stdDeviation="6"/><feOffset dy="6"/><feComponentTransfer><feFuncA type="linear" slope=".18"/></feComponentTransfer><feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge></filter>
 <filter id="tier-shadow" x="-30%" y="-30%" width="160%" height="170%"><feGaussianBlur stdDeviation="3"/><feOffset dy="5"/><feComponentTransfer><feFuncA type="linear" slope="0.3"/></feComponentTransfer></filter>
-<linearGradient id="background" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#243541"/><stop offset="1" stop-color="#08090b"/></linearGradient>
+<linearGradient id="background" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#263731"/><stop offset="1" stop-color="#08090b"/></linearGradient>
 <radialGradient id="glare" cx=".5" cy="0" r=".9"><stop offset="0" stop-color="#ffffff" stop-opacity="0.06"/><stop offset="1" stop-color="#ffffff" stop-opacity="0"/></radialGradient>
-<linearGradient id="front" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#aee4fe"/><stop offset=".55" stop-color="#6ccefe"/><stop offset="1" stop-color="#59a9d0"/></linearGradient>
-<linearGradient id="back" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#91dafe"/><stop offset=".6" stop-color="#5fb5e0"/><stop offset="1" stop-color="#43809d"/></linearGradient>
+<linearGradient id="front" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#b6eac6"/><stop offset=".55" stop-color="#7bd997"/><stop offset="1" stop-color="#65b27c"/></linearGradient>
+<linearGradient id="back" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#9ce3b1"/><stop offset=".6" stop-color="#6cbf85"/><stop offset="1" stop-color="#4c875e"/></linearGradient>
 <linearGradient id="sheen" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffffff" stop-opacity=".55"/><stop offset=".38" stop-color="#ffffff" stop-opacity=".06"/><stop offset=".4" stop-color="#ffffff" stop-opacity="0"/></linearGradient>
 <linearGradient id="rim" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ffffff" stop-opacity=".95"/><stop offset=".45" stop-color="#ffffff" stop-opacity=".1"/><stop offset="1" stop-color="#ffffff" stop-opacity=".45"/></linearGradient>
 <linearGradient id="edge" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ffffff" stop-opacity="0.45"/><stop offset=".4" stop-color="#ffffff" stop-opacity="0"/><stop offset="1" stop-color="#ffffff" stop-opacity="0.15"/></linearGradient>
-<linearGradient id="trunk" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#bde9ff"/><stop offset="1" stop-color="#519bbf"/></linearGradient>
+<linearGradient id="trunk" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#c4eed0"/><stop offset="1" stop-color="#5ca371"/></linearGradient>
 </defs>
 <g><g clip-path="url(#tile)">
 <rect width="1024" height="1024" fill="url(#background)"/><rect width="1024" height="1024" fill="url(#glare)"/>
