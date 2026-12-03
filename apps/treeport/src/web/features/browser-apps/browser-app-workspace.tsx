@@ -222,6 +222,8 @@ export function BrowserAppWorkspace({
 
   const pointerActiveRef = useRef(false)
   const pointerTypeRef = useRef('mouse')
+  const pressedKeysRef = useRef(new Set<string>())
+  const modifiersRef = useRef(0)
 
   const touchesRef = useRef(
     new Map<number, { id: number; x: number; y: number }>()
@@ -1543,16 +1545,20 @@ export function BrowserAppWorkspace({
       send({ type: 'takeControl' })
     }
 
-    send({
-      type: 'key',
-      phase,
-      key: pressedKey,
-      modifiers:
-        (event.altKey ? 1 : 0) |
-        (event.ctrlKey ? 2 : 0) |
-        (event.metaKey ? 4 : 0) |
-        (event.shiftKey ? 8 : 0)
-    })
+    const modifiers =
+      (event.altKey ? 1 : 0) |
+      (event.ctrlKey ? 2 : 0) |
+      (event.metaKey ? 4 : 0) |
+      (event.shiftKey ? 8 : 0)
+
+    if (phase === 'down') {
+      pressedKeysRef.current.add(pressedKey)
+    } else {
+      pressedKeysRef.current.delete(pressedKey)
+    }
+
+    modifiersRef.current = modifiers
+    send({ type: 'key', phase, key: pressedKey, modifiers })
   }
 
   useEffect(() => {
@@ -2688,7 +2694,39 @@ export function BrowserAppWorkspace({
                         )
                       }
                     }}
-                    onBlur={cancelTouches}
+                    onBlur={() => {
+                      cancelTouches()
+
+                      // EXTERNAL: Keys released after focus leaves (Alt+Tab, a
+                      // screenshot shortcut) send their keyup elsewhere. The page
+                      // would keep them held, turning every later click into a
+                      // Shift- or Ctrl-click. The final modifier message carries
+                      // no key of its own: it only syncs the page's modifiers.
+                      if (
+                        pressedKeysRef.current.size === 0 &&
+                        modifiersRef.current === 0
+                      ) {
+                        return
+                      }
+
+                      for (const pressed of pressedKeysRef.current) {
+                        send({
+                          type: 'key',
+                          phase: 'up',
+                          key: pressed,
+                          modifiers: 0
+                        })
+                      }
+
+                      send({
+                        type: 'key',
+                        phase: 'up',
+                        key: 'Shift',
+                        modifiers: 0
+                      })
+                      pressedKeysRef.current.clear()
+                      modifiersRef.current = 0
+                    }}
                     onContextMenu={(event) => {
                       if (!active || inputBlocked || !connectionRef.current) {
                         event.preventDefault()
