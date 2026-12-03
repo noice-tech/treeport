@@ -46,6 +46,10 @@ export async function captureChromiumWebCodecs(
     framerate: 120,
     latencyMode: 'realtime',
     bitrateMode: 'variable',
+    // EXTERNAL: Chromium's software H.264 encoder otherwise treats pages as camera
+    // video: it overshoots the bitrate on scrolling text and inserts keyframes.
+    // Screen-content mode finds scrolled blocks instead of coding them again.
+    contentHint: 'text',
     hardwareAcceleration: 'prefer-hardware',
     avc: { format: 'annexb' }
   }
@@ -63,7 +67,9 @@ export async function captureChromiumWebCodecs(
     )
   }
 
-  const WINDOW = 4
+  const MIN_WINDOW = 2
+  const MAX_WINDOW = 32
+  const ROUND_TRIP_PERIOD_MS = 5_000
   const MAX_SOCKET_BUFFER = 1024 * 1024
   const socket = new WebSocket(url)
 
@@ -92,6 +98,11 @@ export async function captureChromiumWebCodecs(
   let encoding = 0
   let acknowledged = 0
   let acknowledgedAt = 0
+  let window = 4
+  let sent: { sequence: number; at: number; limited: boolean }[] = []
+  let shortestRoundTrip = Infinity
+  let previousShortestRoundTrip = Infinity
+  let shortestSince = 0
   let forceKey = false
   let refinements = 0
   let announced = false
@@ -106,6 +117,10 @@ export async function captureChromiumWebCodecs(
     sequence = 0
     encoding = 0
     acknowledged = 0
+    sent = []
+    window = 4
+    shortestRoundTrip = Infinity
+    previousShortestRoundTrip = Infinity
     announced = false
 
     for (const timer of [retry, idle]) {
@@ -164,7 +179,7 @@ export async function captureChromiumWebCodecs(
       !latest ||
       latestEncoded ||
       encoding > 0 ||
-      sequence - acknowledged >= WINDOW
+      sequence - acknowledged >= window
     ) {
       return
     }
@@ -224,6 +239,7 @@ export async function captureChromiumWebCodecs(
       performance.now() - acknowledgedAt > 3_000
     ) {
       acknowledged = sequence
+      sent = []
       acknowledgedAt = performance.now()
       forceKey = true
       latestEncoded = false
@@ -255,6 +271,31 @@ export async function captureChromiumWebCodecs(
           Math.min(command.sequence, sequence)
         )
         acknowledgedAt = performance.now()
+        const answered = sent.find((item) => item.sequence === command.sequence)
+        sent = sent.filter((item) => item.sequence > command.sequence)
+
+        if (answered) {
+          const roundTrip = Math.max(1, acknowledgedAt - answered.at)
+
+          if (acknowledgedAt - shortestSince > ROUND_TRIP_PERIOD_MS) {
+            previousShortestRoundTrip = shortestRoundTrip
+            shortestRoundTrip = Infinity
+            shortestSince = acknowledgedAt
+          }
+
+          shortestRoundTrip = Math.min(shortestRoundTrip, roundTrip)
+          const base = Math.min(shortestRoundTrip, previousShortestRoundTrip)
+          // EXTERNAL: Decoders and browser timers add a few milliseconds of jitter.
+          const delay = Math.max(0, roundTrip - base - 8)
+          const queued = (window * delay) / roundTrip
+
+          if (queued > 2) {
+            window = Math.max(MIN_WINDOW, window - 1 / window)
+          } else if (queued < 1 && answered.limited) {
+            window = Math.min(MAX_WINDOW, window + 1 / window)
+          }
+        }
+
         encode()
       }
 
@@ -264,6 +305,7 @@ export async function captureChromiumWebCodecs(
     if (command.type === 'keyframe') {
       if (epoch && command.epoch === epoch) {
         acknowledged = sequence
+        sent = []
         acknowledgedAt = performance.now()
         forceKey = true
         latestEncoded = false
@@ -334,6 +376,11 @@ export async function captureChromiumWebCodecs(
         header.setUint8(16, chunk.type === 'key' ? 1 : 0)
         chunk.copyTo(packet.subarray(17))
         socket.send(packet)
+        sent.push({
+          sequence,
+          at: performance.now(),
+          limited: sequence - acknowledged + 1 >= window
+        })
         encode()
       },
       error: (error) => fail(error.message)
@@ -478,6 +525,7 @@ export async function captureChromiumWebCodecs(
       captured,
       droppedRaw: dropped,
       inFlight: sequence - acknowledged,
+      window,
       encodeQueueSize: encoder?.encodeQueueSize ?? 0,
       socketBufferedAmount: socket.bufferedAmount,
       retainedRawFrames: latest ? 1 : 0,
