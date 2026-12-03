@@ -5,8 +5,8 @@ const THEME_STORAGE_KEY = 'treeport-theme'
 const ACCENT_STORAGE_KEY = 'treeport-accent'
 
 export const ACCENT_PRESETS = [
-  { label: 'Tide', color: DEFAULT_ACCENT },
-  { label: 'Moss', color: '#7bd997' },
+  { label: 'Moss', color: DEFAULT_ACCENT },
+  { label: 'Tide', color: '#6ccefe' },
   { label: 'Amber', color: '#f2b458' },
   { label: 'Rose', color: '#f7a7b3' },
   { label: 'Violet', color: '#c5b4fb' }
