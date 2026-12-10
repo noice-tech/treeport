@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url'
 import { z } from 'zod'
 import * as Effect from 'effect/Effect'
 import type { TerminalLaunchSpec } from './contract.ts'
+import { quoteShellArgv } from './program-resume.ts'
 import { integrateShellLaunch } from './shell-integration.ts'
 
 const FORWARDED_SIGNALS = ['SIGTERM', 'SIGINT', 'SIGHUP'] as const
@@ -14,6 +15,7 @@ const launchSpecSchema = z
   .object({
     shell: z.string(),
     command: z.string().nullable(),
+    resumeArgv: z.array(z.string()).min(1).optional(),
     afterExit: z.enum(['shell', 'close', 'closeOnSuccess']),
     cwd: z.string(),
     env: z.record(z.string(), z.string()),
@@ -314,18 +316,23 @@ export function runLaunchSpec(
       Boolean(spec.shellIntegrationDir)
     )
 
-    if (spec.command !== null && command.integrated) {
+    const runCommand =
+      spec.resumeArgv && spec.resumeArgv.length > 0
+        ? quoteShellArgv(spec.resumeArgv, spec.shell)
+        : spec.command
+
+    if (runCommand !== null && command.integrated) {
       command.env = {
         ...command.env,
-        TREEPORT_RUN_COMMAND: spec.command,
+        TREEPORT_RUN_COMMAND: runCommand,
         TREEPORT_RUN_AFTER: spec.afterExit
       }
 
       if (dependencies.resultPath) {
         command.env.TREEPORT_RUN_RESULT = dependencies.resultPath
       }
-    } else if (spec.command !== null) {
-      command.argv = [...command.argv, '-i', '-c', spec.command]
+    } else if (runCommand !== null) {
+      command.argv = [...command.argv, '-i', '-c', runCommand]
     }
 
     const result = yield* runChild(command.argv, {
