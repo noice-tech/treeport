@@ -37,6 +37,7 @@ interface TerminalSetupTask {
 export interface TerminalLaunchSpec {
   shell: string
   command: string | null
+  resumeArgv?: string[] | undefined
   afterExit: TerminalAfterExit
   cwd: string
   env: Record<string, string>

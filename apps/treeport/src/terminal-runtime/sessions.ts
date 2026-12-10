@@ -43,6 +43,13 @@ import {
 import { PersistentSession } from './session-client.ts'
 import { decodeTerminalEngineMetadata, terminalSessionName } from './api.ts'
 import {
+  generateProgramResumeToken,
+  OSC7577_TOKEN_ENV,
+  parseProgramResumePayload,
+  ProgramResumeScanner,
+  type ProgramResumeRecord
+} from './program-resume.ts'
+import {
   integrateShellLaunch,
   prepareShellIntegration
 } from './shell-integration.ts'
@@ -74,6 +81,13 @@ const engineMarkerSchema = z.object({
   width: z.number().min(1).max(100),
   height: z.number().min(1).max(200)
 })
+
+const persistedResumeSchema = z
+  .object({
+    argv: z.array(z.string()).min(1).max(64),
+    cwd: z.string().nullable()
+  })
+  .strict()
 
 type TerminalHostAttachment = TerminalHostSnapshot & {
   output: Stream.Stream<TerminalHostOutput, unknown>
@@ -140,6 +154,10 @@ type RuntimeCommand =
       readonly batch: number
       readonly replaying: boolean
     }
+  | {
+      readonly _tag: 'PersistResume'
+      readonly resume: ProgramResumeRecord | null
+    }
   | { readonly _tag: 'Exit'; readonly exitCode: number; readonly at: number }
 
 type ProgramStatusRecord = Omit<TerminalActivity, 'since'>
@@ -155,6 +173,10 @@ interface HostedTerminalSession extends Omit<HostedTerminal, 'status'> {
   readonly cwd: string
   readonly specPath: string | null
   readonly shellName: string
+  readonly osc7577Token: string | null
+  readonly resumeScanner: ProgramResumeScanner
+  readonly resumeStatePath: string | null
+  resume: ProgramResumeRecord | null
   title: string | null
   commandTitle: string | null
   commandRunning: boolean | null
@@ -652,13 +674,31 @@ export class TerminalHostSessions {
             return
           }
 
-          const command =
-            archived.commandExitCode === null ? input.command : null
+          const resumeRecord = archived.resume
+
+          const resumeCwd =
+            resumeRecord?.cwd !== null &&
+            resumeRecord?.cwd !== undefined &&
+            (yield* nodePromise(() =>
+              fs.stat(resumeRecord.cwd!).then(
+                (stats) => stats.isDirectory(),
+                () => false
+              )
+            ))
+              ? resumeRecord.cwd
+              : null
+
+          let command: string | null = null
+
+          if (resumeRecord !== null || archived.commandExitCode === null) {
+            command = input.command
+          }
 
           const pwd = archived.pwd?.replace(/^~(?=\/|$)/u, os.homedir()) ?? null
 
           const cwd =
-            command === null &&
+            resumeCwd ??
+            ((resumeRecord !== null || command === null) &&
             pwd !== null &&
             (yield* nodePromise(() =>
               fs.stat(pwd).then(
@@ -667,7 +707,7 @@ export class TerminalHostSessions {
               )
             ))
               ? pwd
-              : input.cwd
+              : input.cwd)
 
           // EXTERNAL: The formatter reads the active screen; leave a full-screen
           // program's alternate screen to keep the shell history beneath it.
@@ -704,13 +744,25 @@ export class TerminalHostSessions {
             )
           }
 
+          if (archived.resumeStatePath) {
+            const resumeStatePath = archived.resumeStatePath
+            yield* nodePromise(() =>
+              Promise.all(
+                ['', '.tmp'].map((suffix) =>
+                  fs.rm(`${resumeStatePath}${suffix}`, { force: true })
+                )
+              )
+            )
+          }
+
           const restored = {
             outputPath: path.join(
               this.options.runtimeDir,
               'terminal-specs',
               `${path.basename(directory)}-${crypto.randomUUID()}.restore`
             ),
-            generation: sessionGeneration + 1
+            generation: sessionGeneration + 1,
+            resumeArgv: resumeRecord?.argv ?? null
           }
 
           yield* nodePromise(() =>
@@ -841,7 +893,11 @@ export class TerminalHostSessions {
   createTerminal(
     input: TerminalCreateInput,
     retainedOwner: PersistentSession | null = null,
-    restored: { outputPath: string; generation: number } | null = null
+    restored: {
+      outputPath: string
+      generation: number
+      resumeArgv: readonly string[] | null
+    } | null = null
   ): Effect.Effect<void, TerminalHostSessionError> {
     return Effect.gen(this, function* () {
       if (
@@ -1113,17 +1169,64 @@ export class TerminalHostSessions {
     input: TerminalCreateInput,
     childScope: Scope.CloseableScope,
     retainedOwner: PersistentSession | null,
-    restored: { outputPath: string; generation: number } | null
+    restored: {
+      outputPath: string
+      generation: number
+      resumeArgv: readonly string[] | null
+    } | null
   ): Effect.Effect<HostedTerminalSession, TerminalHostSessionError> {
     return Effect.gen(this, function* () {
       const directShell =
-        input.command === null && !input.setupTasks?.length && !input.setupError
+        input.command === null &&
+        !restored?.resumeArgv?.length &&
+        !input.setupTasks?.length &&
+        !input.setupError
 
       const retainedMetadata = retainedOwner
         ? yield* decodeTerminalEngineMetadata(
             retainedOwner.manifest.metadata
           ).pipe(Effect.mapError(effectError))
         : null
+
+      const osc7577Token = retainedOwner
+        ? (retainedMetadata?.osc7577Token ?? null)
+        : generateProgramResumeToken()
+
+      const sessionDirectory =
+        retainedOwner?.directory ??
+        (this.persistentOptions.sessionExecutable !== undefined
+          ? path.join(
+              this.options.runtimeDir,
+              'sessions',
+              terminalSessionName(input.terminalId, restored?.generation ?? 0)
+            )
+          : null)
+
+      const resumeStatePath = sessionDirectory
+        ? path.join(
+            this.options.runtimeDir,
+            'terminal-specs',
+            `${path.basename(sessionDirectory)}.resume.json`
+          )
+        : null
+
+      let initialResume: ProgramResumeRecord | null = null
+
+      if (retainedOwner && resumeStatePath) {
+        const persisted = yield* nodePromise(() =>
+          fs.readFile(resumeStatePath, 'utf8').catch(() => null)
+        )
+
+        if (persisted !== null) {
+          const parsed = yield* Effect.try(() =>
+            persistedResumeSchema.parse(JSON.parse(persisted))
+          ).pipe(Effect.orElseSucceed(() => null))
+
+          if (parsed && parsed.argv[0]) {
+            initialResume = { argv: parsed.argv, cwd: parsed.cwd }
+          }
+        }
+      }
 
       let specPath: string | null = retainedMetadata?.launchSpecPath ?? null
 
@@ -1140,13 +1243,23 @@ export class TerminalHostSessions {
       }
 
       if (!directShell && !retainedOwner) {
+        const specEnv = { ...input.env }
+
+        if (osc7577Token) {
+          specEnv[OSC7577_TOKEN_ENV] = osc7577Token
+        }
+
         const spec: TerminalLaunchSpec = {
           shell: input.shell,
           command: input.command,
           afterExit: input.afterExit,
           cwd: input.cwd,
-          env: { ...input.env },
+          env: specEnv,
           shellIntegrationDir: this.shellIntegrationDir
+        }
+
+        if (restored?.resumeArgv?.length) {
+          spec.resumeArgv = [...restored.resumeArgv]
         }
 
         if (input.setupTasks !== undefined) {
@@ -1200,6 +1313,7 @@ export class TerminalHostSessions {
       inheritedEnvironment.TERM = 'xterm-256color'
       // EXTERNAL: xterm supports RGB colors; TERM alone makes apps fall back to 256 colors.
       inheritedEnvironment.COLORTERM = 'truecolor'
+      delete inheritedEnvironment[OSC7577_TOKEN_ENV]
 
       if (
         this.options.sshAgentDiscovery.platform === 'darwin' &&
@@ -1250,9 +1364,18 @@ export class TerminalHostSessions {
         )
       }
 
+      const directInputEnv = {
+        ...inheritedEnvironment,
+        ...input.env
+      }
+
+      if (osc7577Token) {
+        directInputEnv[OSC7577_TOKEN_ENV] = osc7577Token
+      }
+
       const directLaunch = integrateShellLaunch(
         [input.shell, '-l'],
-        { ...inheritedEnvironment, ...input.env },
+        directInputEnv,
         this.shellIntegrationDir,
         directShell
       )
@@ -1359,6 +1482,17 @@ export class TerminalHostSessions {
             Queue.unsafeOffer(hosted.runtimeCommands, { _tag: 'TitleState' })
 
             if (event.kind === 'commandEnd') {
+              if (hosted.resume !== null) {
+                hosted.resume = null
+
+                if (!hosted.replaying && hosted.resumeStatePath) {
+                  Queue.unsafeOffer(hosted.runtimeCommands, {
+                    _tag: 'PersistResume',
+                    resume: null
+                  })
+                }
+              }
+
               Queue.unsafeOffer(hosted.runtimeCommands, {
                 _tag: 'Prompt',
                 at: hosted.processingTime,
@@ -1400,6 +1534,19 @@ export class TerminalHostSessions {
           },
           reset: () => {
             if (hosted) {
+              hosted.resumeScanner.reset()
+
+              if (hosted.resume !== null) {
+                hosted.resume = null
+
+                if (!hosted.replaying && hosted.resumeStatePath) {
+                  Queue.unsafeOffer(hosted.runtimeCommands, {
+                    _tag: 'PersistResume',
+                    resume: null
+                  })
+                }
+              }
+
               Queue.unsafeOffer(hosted.runtimeCommands, {
                 _tag: 'Reset',
                 at: hosted.processingTime,
@@ -1417,6 +1564,24 @@ export class TerminalHostSessions {
         childScope,
         Effect.sync(() => terminal.dispose())
       )
+
+      const sessionMetadata: TerminalCreateInput & {
+        engineVersion: 1
+        launchSpecPath: string | null
+        updatedAt: string
+        sessionGeneration: number
+        osc7577Token?: string
+      } = {
+        ...input,
+        engineVersion: 1,
+        launchSpecPath: specPath,
+        updatedAt: input.createdAt,
+        sessionGeneration: restored?.generation ?? 0
+      }
+
+      if (osc7577Token) {
+        sessionMetadata.osc7577Token = osc7577Token
+      }
 
       const child: IPty | PersistentSession =
         retainedOwner ??
@@ -1452,13 +1617,7 @@ export class TerminalHostSessions {
                 env: directShell ? directEnvironment : inheritedEnvironment,
                 cols: size.cols,
                 rows: size.rows,
-                metadata: JSON.stringify({
-                  ...input,
-                  engineVersion: 1,
-                  launchSpecPath: specPath,
-                  updatedAt: input.createdAt,
-                  sessionGeneration: restored?.generation ?? 0
-                })
+                metadata: JSON.stringify(sessionMetadata)
               })
             )
           : yield* Effect.try({
@@ -1528,10 +1687,15 @@ export class TerminalHostSessions {
         cwd: input.cwd,
         specPath,
         shellName: path.basename(input.shell).replace(/^-/u, ''),
+        osc7577Token,
+        resumeScanner: new ProgramResumeScanner(),
+        resumeStatePath,
+        resume: initialResume,
         title: null,
         commandTitle: null,
         commandRunning: null,
-        launchRunning: input.command !== null,
+        launchRunning:
+          input.command !== null || Boolean(restored?.resumeArgv?.length),
         commandLine: null,
         foreground: null,
         pwd: null,
@@ -1664,16 +1828,57 @@ export class TerminalHostSessions {
             index++
           }
 
+          const scanResume = (data: string) => {
+            if (!session.osc7577Token) {
+              return
+            }
+
+            const token = session.osc7577Token
+
+            session.resumeScanner.push(data, (body) => {
+              const event = parseProgramResumePayload(body, token, {
+                checkFreshness: !session.replaying
+              })
+
+              if (!event) {
+                return
+              }
+
+              if (event.kind === 'set') {
+                session.resume = { argv: event.argv, cwd: event.cwd }
+
+                if (!session.replaying && session.resumeStatePath) {
+                  Queue.unsafeOffer(session.runtimeCommands, {
+                    _tag: 'PersistResume',
+                    resume: session.resume
+                  })
+                }
+              } else if (session.resume !== null) {
+                session.resume = null
+
+                if (!session.replaying && session.resumeStatePath) {
+                  Queue.unsafeOffer(session.runtimeCommands, {
+                    _tag: 'PersistResume',
+                    resume: null
+                  })
+                }
+              }
+            })
+          }
+
           if (session.replaying && session.pty instanceof PersistentSession) {
             for (const output of batch) {
               session.processingSequence = output.sequence
               session.processingTime = output.at
               session.terminal.write(output.data)
+              scanResume(output.data)
             }
           } else {
+            const combined = batch.map((output) => output.data).join('')
             session.processingSequence = batch.at(-1)!.sequence
             session.processingTime = batch.at(-1)!.at
-            session.terminal.write(batch.map((output) => output.data).join(''))
+            session.terminal.write(combined)
+            scanResume(combined)
           }
 
           if (
@@ -1926,7 +2131,58 @@ export class TerminalHostSessions {
             return
           }
 
+          case 'PersistResume':
+            if (session.resumeStatePath) {
+              const targetPath = session.resumeStatePath
+
+              if (command.resume === null) {
+                yield* nodePromise(() =>
+                  Promise.all(
+                    ['', '.tmp'].map((suffix) =>
+                      fs.rm(`${targetPath}${suffix}`, { force: true })
+                    )
+                  )
+                ).pipe(Effect.ignore)
+              } else {
+                const payload = JSON.stringify(command.resume)
+                yield* nodePromise(async () => {
+                  const file = await fs.open(`${targetPath}.tmp`, 'w', 0o600)
+                  await file.writeFile(payload)
+                  await file.sync()
+                  await file.close()
+                  await fs.rename(`${targetPath}.tmp`, targetPath)
+                }).pipe(
+                  Effect.catchAll((cause) =>
+                    Effect.logWarning(
+                      'Failed to persist program resume state'
+                    ).pipe(
+                      Effect.annotateLogs({
+                        terminalId: session.id,
+                        cause: cause.message
+                      })
+                    )
+                  )
+                )
+              }
+            }
+
+            return
+
           case 'Exit':
+            session.resume = null
+
+            if (session.resumeStatePath) {
+              const targetPath = session.resumeStatePath
+
+              yield* nodePromise(() =>
+                Promise.all(
+                  ['', '.tmp'].map((suffix) =>
+                    fs.rm(`${targetPath}${suffix}`, { force: true })
+                  )
+                )
+              ).pipe(Effect.ignore)
+            }
+
             yield* this.observeCommandExit(session).pipe(
               Effect.catchAll((error) => Effect.logError(error.message))
             )
@@ -2751,17 +3007,34 @@ export class TerminalHostSessions {
           if (session.pty instanceof PersistentSession) {
             const owner = session.pty
 
-            const { input } = yield* decodeTerminalEngineMetadata(
-              owner.manifest.metadata
-            ).pipe(Effect.orDie)
+            const { input, sessionGeneration, osc7577Token } =
+              yield* decodeTerminalEngineMetadata(owner.manifest.metadata).pipe(
+                Effect.orDie
+              )
 
-            const metadata = JSON.stringify({
+            const nextMetadata: typeof input & {
+              engineVersion: 1
+              launchSpecPath: string | null
+              updatedAt: string
+              sessionGeneration?: number
+              osc7577Token?: string
+            } = {
               ...input,
               engineVersion: 1,
               worktreeId,
               launchSpecPath: session.specPath,
               updatedAt
-            })
+            }
+
+            if (sessionGeneration !== undefined) {
+              nextMetadata.sessionGeneration = sessionGeneration
+            }
+
+            if (osc7577Token) {
+              nextMetadata.osc7577Token = osc7577Token
+            }
+
+            const metadata = JSON.stringify(nextMetadata)
 
             yield* nodePromise(() => owner.setMetadata(metadata)).pipe(
               Effect.orDie
@@ -2792,17 +3065,34 @@ export class TerminalHostSessions {
           if (session.pty instanceof PersistentSession) {
             const owner = session.pty
 
-            const { input } = yield* decodeTerminalEngineMetadata(
-              owner.manifest.metadata
-            ).pipe(Effect.orDie)
+            const { input, sessionGeneration, osc7577Token } =
+              yield* decodeTerminalEngineMetadata(owner.manifest.metadata).pipe(
+                Effect.orDie
+              )
 
-            const metadata = JSON.stringify({
+            const nextMetadata: typeof input & {
+              engineVersion: 1
+              launchSpecPath: string | null
+              updatedAt: string
+              sessionGeneration?: number
+              osc7577Token?: string
+            } = {
               ...input,
               engineVersion: 1,
               name,
               launchSpecPath: session.specPath,
               updatedAt
-            })
+            }
+
+            if (sessionGeneration !== undefined) {
+              nextMetadata.sessionGeneration = sessionGeneration
+            }
+
+            if (osc7577Token) {
+              nextMetadata.osc7577Token = osc7577Token
+            }
+
+            const metadata = JSON.stringify(nextMetadata)
 
             yield* nodePromise(() => owner.setMetadata(metadata)).pipe(
               Effect.orDie
@@ -3022,6 +3312,19 @@ export class TerminalHostSessions {
                   Promise.all(
                     ['', '.result', '.result.tmp'].map((suffix) =>
                       fs.rm(`${session.specPath}${suffix}`, { force: true })
+                    )
+                  )
+                )
+              : Effect.void
+          ),
+          Effect.zipRight(
+            session.resumeStatePath
+              ? nodePromise(() =>
+                  Promise.all(
+                    ['', '.tmp'].map((suffix) =>
+                      fs.rm(`${session.resumeStatePath}${suffix}`, {
+                        force: true
+                      })
                     )
                   )
                 )

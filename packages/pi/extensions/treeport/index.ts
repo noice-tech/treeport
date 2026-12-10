@@ -1,3 +1,4 @@
+import crypto from 'node:crypto'
 import type {
   ExtensionAPI,
   ExtensionContext
@@ -101,11 +102,27 @@ function managedContext(value: ContextOutput): ManagedContext | null {
 }
 
 export default function treeportExtension(pi: ExtensionAPI): void {
+  const osc7577Token = process.env.OSC7577_TOKEN?.trim() || null
+  delete process.env.OSC7577_TOKEN
+
   let badgeVisible = false
   let lastWarning: string | null = null
   let refreshTimer: ReturnType<typeof setInterval> | null = null
   let lifecycle: AbortController | null = null
   let refreshing = false
+
+  const emitOsc7577 = (body: string) => {
+    if (!osc7577Token || !process.stdout.isTTY) {
+      return
+    }
+
+    const mac = crypto
+      .createHash('sha256')
+      .update(`${body}:${osc7577Token}`)
+      .digest('hex')
+
+    process.stdout.write(`\x1b]7577;${body}:mac=${mac}\x1b\\`)
+  }
 
   const toolNames = registerTreeportTools(pi, ContextSchema)
 
@@ -307,6 +324,23 @@ export default function treeportExtension(pi: ExtensionAPI): void {
     restoreTools(sessionContext)
     refreshing = false
     lastWarning = null
+
+    const sessionFile = sessionContext.sessionManager.getSessionFile()
+
+    if (sessionContext.hasUI && sessionFile) {
+      const encodedArgv = ['pi', '--session', sessionFile]
+        .map((arg) => Buffer.from(arg, 'utf8').toString('base64'))
+        .join(',')
+
+      const encodedCwd = Buffer.from(sessionContext.cwd, 'utf8').toString(
+        'base64'
+      )
+
+      emitOsc7577(
+        `pid=${process.pid}:time=${Math.floor(Date.now() / 1000)}:argv=${encodedArgv}:cwd=${encodedCwd}`
+      )
+    }
+
     await refreshContext(sessionContext)
 
     if (startedLifecycle.signal.aborted) {
@@ -324,6 +358,12 @@ export default function treeportExtension(pi: ExtensionAPI): void {
   })
 
   pi.on('session_shutdown', (_event, sessionContext) => {
+    if (sessionContext.hasUI) {
+      emitOsc7577(
+        `pid=${process.pid}:time=${Math.floor(Date.now() / 1000)}:clear=1`
+      )
+    }
+
     if (refreshTimer) {
       clearInterval(refreshTimer)
     }

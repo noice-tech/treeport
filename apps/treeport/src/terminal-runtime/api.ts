@@ -536,7 +536,8 @@ export function decodeTerminalEngineMetadata(source: string) {
         engineVersion: Schema.Literal(1),
         launchSpecPath: Schema.NullOr(Schema.String),
         updatedAt: Schema.String,
-        sessionGeneration: Schema.optional(Schema.NonNegativeInt)
+        sessionGeneration: Schema.optional(Schema.NonNegativeInt),
+        osc7577Token: Schema.optional(Schema.String)
       })
     )(parsed).pipe(
       Effect.mapError((cause) => new TerminalHostFrameDecodeError({ cause }))
