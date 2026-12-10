@@ -485,32 +485,24 @@ function installRendererSecurity(
 
     // SAFETY: The digit expression restricts the interpolated command to the DesktopCommand tab range.
     const command: DesktopCommand | undefined = input.alt
-      ? code === 'keyb' && process.platform !== 'darwin'
-        ? input.shift
-          ? 'toggle-full-view'
-          : 'toggle-apps-panel'
-        : undefined
+      ? undefined
       : input.shift
         ? code === 'bracketleft'
           ? 'select-previous-worktree'
           : code === 'bracketright'
             ? 'select-next-worktree'
-            : code === 'keyb' && process.platform === 'darwin'
-              ? 'toggle-full-view'
-              : undefined
+            : undefined
         : key === 'n'
           ? 'new-worktree'
           : key === 't'
             ? 'new-terminal'
             : key === 'p'
               ? 'new-app'
-              : key === 'b' && process.platform === 'darwin'
-                ? 'toggle-apps-panel'
-                : key === 'w'
-                  ? 'close-app'
-                  : /^[1-9]$/.test(key)
-                    ? (`select-tab-${key}` as DesktopCommand)
-                    : undefined
+              : key === 'w'
+                ? 'close-app'
+                : /^[1-9]$/.test(key)
+                  ? (`select-tab-${key}` as DesktopCommand)
+                  : undefined
 
     if (
       input.type !== 'keyDown' ||

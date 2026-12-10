@@ -6,7 +6,9 @@ import {
   PlusIcon,
   XMarkIcon
 } from '@heroicons/react/16/solid'
+import type { BrowserApp } from '#protocol/browser'
 import type { TerminalRecord } from '#protocol/terminal'
+import type { WebApp } from '@treeport/app-sdk'
 import { Button } from '../../components/ui/button'
 import {
   Popover,
@@ -104,17 +106,23 @@ export function WorkspaceSidebar({
 
 export function WorkspaceMobileHeader({
   terminal,
+  app,
+  appTitle,
   notificationCenter
 }: {
   terminal: TerminalRecord | null
+  app: BrowserApp | WebApp | null
+  appTitle: string | null
   notificationCenter: ReactNode
 }) {
   const { isMobile, openMobile } = useSidebar()
   const { titles: runtimeTitles } = useTerminalNavigationMetadata()
 
-  const title = terminal
-    ? terminalDisplayTitle(runtimeTitles.get(terminal.id), terminal.name)
-    : ''
+  const title = app
+    ? (appTitle ?? app.title)
+    : terminal
+      ? terminalDisplayTitle(runtimeTitles.get(terminal.id), terminal.name)
+      : ''
 
   return (
     <header
@@ -136,30 +144,34 @@ export function WorkspaceMobileHeader({
       >
         {title}
       </span>
-      <SidebarAction
-        label="Zoom out terminal text"
-        className="icon-button text-zinc-400 hover:bg-white/5 hover:text-zinc-100"
-        disabled={!terminal}
-        onClick={() => {
-          if (terminal) {
-            terminalSessions.zoom(terminal.id, 'zoom-out')
-          }
-        }}
-      >
-        <MinusIcon />
-      </SidebarAction>
-      <SidebarAction
-        label="Zoom in terminal text"
-        className="icon-button text-zinc-400 hover:bg-white/5 hover:text-zinc-100"
-        disabled={!terminal}
-        onClick={() => {
-          if (terminal) {
-            terminalSessions.zoom(terminal.id, 'zoom-in')
-          }
-        }}
-      >
-        <PlusIcon />
-      </SidebarAction>
+      {!app ? (
+        <>
+          <SidebarAction
+            label="Zoom out terminal text"
+            className="icon-button text-zinc-400 hover:bg-white/5 hover:text-zinc-100"
+            disabled={!terminal}
+            onClick={() => {
+              if (terminal) {
+                terminalSessions.zoom(terminal.id, 'zoom-out')
+              }
+            }}
+          >
+            <MinusIcon />
+          </SidebarAction>
+          <SidebarAction
+            label="Zoom in terminal text"
+            className="icon-button text-zinc-400 hover:bg-white/5 hover:text-zinc-100"
+            disabled={!terminal}
+            onClick={() => {
+              if (terminal) {
+                terminalSessions.zoom(terminal.id, 'zoom-in')
+              }
+            }}
+          >
+            <PlusIcon />
+          </SidebarAction>
+        </>
+      ) : null}
       {notificationCenter}
     </header>
   )

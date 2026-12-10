@@ -1,9 +1,11 @@
-import { useLayoutEffect, useRef } from 'react'
+import { useLayoutEffect, useRef, type ReactNode } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { useLocation } from '@tanstack/react-router'
+import type { BrowserApp } from '#protocol/browser'
 import type { ProjectRecord } from '#protocol/project'
 import type { TerminalAfterExit, TerminalRecord } from '#protocol/terminal'
 import type { TerminalSize } from '#protocol/terminal-session'
+import type { WebApp } from '@treeport/app-sdk'
 import type { WorktreeRecord } from '#protocol/worktree'
 import { parseResponse, rpc } from '../../api'
 import { useSidebar } from '../../components/ui/sidebar'
@@ -17,9 +19,10 @@ import { TerminalView } from '../../terminal-view'
 import { TerminalSplitWorkspace } from './terminal-split-workspace'
 import {
   splitTerminalInLayout,
-  terminalIdsInLayoutNode,
   terminalWorkspaceLayouts,
-  type TerminalSplitDirection
+  worktreeWorkspaceLeaves,
+  type TerminalSplitDirection,
+  type WorkspaceLayoutLeaf
 } from './terminal-workspace-layout'
 import { terminalTarget, worktreeTarget } from '../../workspace-navigation'
 import { useWorkspaceNavigate } from '../../workspace-router-navigation'
@@ -30,7 +33,6 @@ import {
   newBrowserCorrelationId,
   registerTerminalCorrelation
 } from '../../agent-tracing'
-import { useWorkspaceSurfaceFocus } from '../apps/workspace-surface-focus-context'
 import { useProjectSwitcherOpen } from '../sidebar/workspace-shell'
 
 export interface CreateTerminalInput {
@@ -139,7 +141,7 @@ export function useTerminalWorkflows({
         worktreeId: request.worktreeId
       })
       let targetFound = false
-      let terminalIds: string[] = []
+      let updatedWorktree: WorktreeRecord | null = null
       queryClient.setQueryData<ProjectRecord[]>(projectsQueryKey, (current) => {
         const update = upsertProjectTerminal(
           current,
@@ -148,11 +150,10 @@ export function useTerminalWorkflows({
         )
 
         targetFound = update.found
-        terminalIds =
+        updatedWorktree =
           update.projects
             ?.flatMap((project) => project.worktrees)
-            .find((worktree) => worktree.id === request.worktreeId)
-            ?.terminals.map((candidate) => candidate.id) ?? []
+            .find((worktree) => worktree.id === request.worktreeId) ?? null
 
         return update.projects
       })
@@ -163,23 +164,18 @@ export function useTerminalWorkflows({
 
       if (request.splitPlacement) {
         const { targetTerminalId, direction } = request.splitPlacement
-        const storedLayout = terminalWorkspaceLayouts.read(request.worktreeId)
-        terminalWorkspaceLayouts.update(
-          request.worktreeId,
-          terminalIds.length
-            ? terminalIds
-            : [
-                ...(storedLayout?.groups.flatMap(terminalIdsInLayoutNode) ??
-                  []),
-                terminal.id
-              ],
-          (layout) =>
-            splitTerminalInLayout(
-              layout,
-              targetTerminalId,
-              terminal.id,
-              direction
-            )
+
+        const leaves: WorkspaceLayoutLeaf[] = updatedWorktree
+          ? worktreeWorkspaceLeaves(updatedWorktree)
+          : [{ type: 'terminal', terminalId: terminal.id }]
+
+        terminalWorkspaceLayouts.update(request.worktreeId, leaves, (layout) =>
+          splitTerminalInLayout(
+            layout,
+            targetTerminalId,
+            { type: 'terminal', terminalId: terminal.id },
+            direction
+          )
         )
       }
 
@@ -498,53 +494,76 @@ export function useTerminalWorkflows({
 export function TerminalWorkspace({
   selectedWorktree,
   selectedTerminal,
+  selectedApp,
+  retainedApps,
+  renderApp,
   loading,
   dialogOpen,
-  onSelectTerminal
+  onSelectTerminal,
+  onSelectApp
 }: {
   selectedWorktree: WorktreeRecord | null
   selectedTerminal: TerminalRecord | null
+  selectedApp: BrowserApp | WebApp | null
+  retainedApps: Array<BrowserApp | WebApp>
+  renderApp: (
+    app: BrowserApp | WebApp,
+    options: { active: boolean; focused: boolean }
+  ) => ReactNode
   loading: boolean
   dialogOpen: boolean
   onSelectTerminal: (terminal: TerminalRecord) => void
+  onSelectApp: (app: BrowserApp | WebApp) => void
 }) {
   const queryClient = useQueryClient()
-  const { focusedSurface } = useWorkspaceSurfaceFocus()
   const { isMobile, openMobile: drawerOpen } = useSidebar()
   const projectSwitcherOpen = useProjectSwitcherOpen()
 
   const autoFocusBlocked =
-    focusedSurface === 'tool' ||
-    dialogOpen ||
-    projectSwitcherOpen ||
-    (isMobile && drawerOpen)
+    dialogOpen || projectSwitcherOpen || (isMobile && drawerOpen)
 
   const onStatusChange = () =>
     void queryClient.invalidateQueries({ queryKey: projectsQueryKey })
 
-  if (selectedWorktree && selectedTerminal) {
+  const activeItem = selectedApp
+    ? { id: selectedApp.id, kind: 'app' as const }
+    : selectedTerminal
+      ? { id: selectedTerminal.id, kind: 'terminal' as const }
+      : null
+
+  if (selectedWorktree && activeItem) {
     return (
       <TerminalSplitWorkspace
-        key={selectedWorktree.id}
         worktree={selectedWorktree}
-        selectedTerminal={selectedTerminal}
+        selectedItemId={activeItem.id}
+        selectedItemKind={activeItem.kind}
         loading={loading}
         autoFocusBlocked={autoFocusBlocked}
+        retainedApps={retainedApps}
+        renderApp={renderApp}
         onSelectTerminal={onSelectTerminal}
+        onSelectApp={onSelectApp}
         onStatusChange={onStatusChange}
       />
     )
   }
 
   return (
-    <TerminalView
-      worktree={selectedWorktree}
-      terminal={selectedTerminal}
-      loading={loading}
-      active
-      autoFocusBlocked={autoFocusBlocked}
-      onActivate={() => undefined}
-      onStatusChange={onStatusChange}
-    />
+    <>
+      <TerminalView
+        worktree={selectedWorktree}
+        terminal={selectedTerminal}
+        loading={loading}
+        active
+        autoFocusBlocked={autoFocusBlocked}
+        onActivate={() => undefined}
+        onStatusChange={onStatusChange}
+      />
+      {retainedApps.map((app) => (
+        <div key={app.id} className="hidden">
+          {renderApp(app, { active: false, focused: false })}
+        </div>
+      ))}
+    </>
   )
 }

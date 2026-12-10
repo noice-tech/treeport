@@ -1,7 +1,23 @@
+import type { BrowserApp } from '#protocol/browser'
 import type { TerminalRecord } from '#protocol/terminal'
+import type { WebApp } from '@treeport/app-sdk'
+
+export type WorkspaceDragItem =
+  | {
+      kind: 'terminal'
+      id: string
+      worktreeId: string
+      terminal: TerminalRecord
+    }
+  | {
+      kind: 'app'
+      id: string
+      worktreeId: string
+      app: BrowserApp | WebApp
+    }
 
 export interface TerminalLayoutDragSnapshot {
-  terminal: TerminalRecord
+  item: WorkspaceDragItem
   clientX: number
   clientY: number
 }
@@ -21,16 +37,16 @@ class TerminalLayoutDragStore {
 
   getSnapshot = (): TerminalLayoutDragSnapshot | null => this.snapshot
 
-  update(terminal: TerminalRecord, clientX: number, clientY: number): void {
-    this.snapshot = { terminal, clientX, clientY }
+  update(item: WorkspaceDragItem, clientX: number, clientY: number): void {
+    this.snapshot = { item, clientX, clientY }
 
     for (const listener of this.listeners) {
       listener()
     }
   }
 
-  finish(terminal: TerminalRecord, clientX: number, clientY: number): boolean {
-    const snapshot = { terminal, clientX, clientY }
+  finish(item: WorkspaceDragItem, clientX: number, clientY: number): boolean {
+    const snapshot = { item, clientX, clientY }
     const handled = this.dropHandler?.(snapshot) ?? false
     this.clear()
 

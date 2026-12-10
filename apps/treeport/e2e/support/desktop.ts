@@ -22,8 +22,6 @@ export async function installDesktopBridge(
       | `split-terminal-${'left' | 'right' | 'up' | 'down'}`
       | 'new-app'
       | 'close-app'
-      | 'toggle-apps-panel'
-      | 'toggle-full-view'
       | 'focus-location'
       | 'find-in-page'
       | 'select-previous-worktree'
