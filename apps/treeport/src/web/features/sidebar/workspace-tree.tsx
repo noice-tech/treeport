@@ -22,7 +22,11 @@ import { Columns2Icon, LoaderCircleIcon, Rows2Icon } from 'lucide-react'
 import type { BrowserApp } from '#protocol/browser'
 import type { ProjectRecord } from '#protocol/project'
 import type { TerminalRecord } from '#protocol/terminal'
-import type { TreeDecoration, TreeDecorationTone, WebApp } from '@treeport/app-sdk'
+import type {
+  TreeDecoration,
+  TreeDecorationTone,
+  WebApp
+} from '@treeport/app-sdk'
 import type { WorktreeRecord } from '#protocol/worktree'
 import { Button } from '../../components/ui/button'
 import {
@@ -1126,7 +1130,9 @@ export function WorkspaceTree({
                           }
 
                           const currentAppIds = worktree.workspaceItems
-                            .filter((candidate) => candidate.kind !== 'terminal')
+                            .filter(
+                              (candidate) => candidate.kind !== 'terminal'
+                            )
                             .map((candidate) => candidate.id)
 
                           const appIdSet = new Set(currentAppIds)

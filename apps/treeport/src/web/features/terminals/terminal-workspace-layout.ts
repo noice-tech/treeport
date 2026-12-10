@@ -38,7 +38,7 @@ const DEFAULT_RATIO = 50
 const LAYOUT_STORAGE_PREFIX = 'treeport-terminal-workspace-v1:'
 const MAX_ITEMS = 128
 
-export function workspaceLayoutLeafId(leaf: WorkspaceLayoutLeaf): string {
+function workspaceLayoutLeafId(leaf: WorkspaceLayoutLeaf): string {
   return leaf.type === 'terminal' ? leaf.terminalId : leaf.appId
 }
 
