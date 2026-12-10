@@ -27,7 +27,6 @@ import {
   requestLocalBrowserOwnerTicket,
   type LocalBrowserOwnerConnection
 } from '../../local-browser-owner-client'
-import { useToolPicker } from '../apps/tool-picker-context'
 
 function browserState(
   webview: TreeportBrowserWebview,
@@ -85,8 +84,6 @@ export function LocalBrowserWebview({
   onPaintRetentionChange: (retained: boolean) => Promise<boolean>
   onFocusSurface: () => void
 }) {
-  const { dismiss } = useToolPicker()
-
   // EXTERNAL: Re-running the setup effect on a mounted <webview> cannot re-attach its
   // guest, so the desktop rejects every later registration. Callers' callbacks change
   // identity while pages load, so the effect reads them as effect events.
@@ -103,7 +100,6 @@ export function LocalBrowserWebview({
   )
 
   const onFocusSurface = useEffectEvent(() => surfaceFocused())
-  const dismissToolPicker = useEffectEvent(() => dismiss())
   const webviewRef = useRef<TreeportBrowserWebview>(null)
   const activeRef = useRef(active)
   const inputBlockedRef = useRef(inputBlocked)
@@ -680,7 +676,6 @@ export function LocalBrowserWebview({
         return
       }
 
-      dismissToolPicker()
       onFocusSurface()
     }
 

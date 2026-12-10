@@ -181,8 +181,6 @@ const desktopBridge = Object.freeze({
           'split-terminal-down',
           'new-app',
           'close-app',
-          'toggle-apps-panel',
-          'toggle-full-view',
           'focus-location',
           'find-in-page',
           'reload',

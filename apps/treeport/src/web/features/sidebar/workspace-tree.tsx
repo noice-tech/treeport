@@ -11,15 +11,22 @@ import {
   DocumentDuplicateIcon,
   EnvelopeIcon,
   FolderPlusIcon,
+  GlobeAltIcon,
   LinkSlashIcon,
   PencilIcon,
   PlusIcon,
   TrashIcon,
   XMarkIcon
 } from '@heroicons/react/16/solid'
+import { Columns2Icon, LoaderCircleIcon, Rows2Icon } from 'lucide-react'
+import type { BrowserApp } from '#protocol/browser'
 import type { ProjectRecord } from '#protocol/project'
 import type { TerminalRecord } from '#protocol/terminal'
-import type { TreeDecoration, TreeDecorationTone } from '@treeport/app-sdk'
+import type {
+  TreeDecoration,
+  TreeDecorationTone,
+  WebApp
+} from '@treeport/app-sdk'
 import type { WorktreeRecord } from '#protocol/worktree'
 import { Button } from '../../components/ui/button'
 import {
@@ -57,14 +64,22 @@ import {
 import { notifyError } from '../notifications/error-notifications'
 import { ReorderableItems } from '../../use-reorderable-items'
 import { useTerminalNavigationMetadata } from '../../terminal-runtime-metadata-react'
-import { terminalLayoutDrag } from '../terminals/terminal-layout-drag'
+import {
+  terminalLayoutDrag,
+  type WorkspaceDragItem
+} from '../terminals/terminal-layout-drag'
 import {
   disconnectTerminalFromLayout,
   normalizeTerminalWorkspaceLayout,
+  reorderWorkspaceLayout,
+  splitTerminalInLayout,
   terminalIdsInLayoutNode,
-  terminalWorkspaceLayouts
+  terminalWorkspaceLayouts,
+  worktreeWorkspaceLeaves,
+  type TerminalSplitDirection,
+  type WorkspaceLayoutLeaf
 } from '../terminals/terminal-workspace-layout'
-import { useWorkspaceSurfaceFocus } from '../apps/workspace-surface-focus-context'
+import { WebAppIcon } from '../web-apps/web-app-icon'
 import type {
   PendingWorktreeCreation,
   RemovalStage
@@ -350,6 +365,61 @@ function WorktreeShell({
   )
 }
 
+function BrowserAppFavicon({ url }: { url: string | null }) {
+  const [failedUrl, setFailedUrl] = useState<string | null>(null)
+
+  return url && failedUrl !== url ? (
+    <img
+      src={url}
+      alt=""
+      className="size-4 shrink-0 object-contain [color-scheme:dark] min-[701px]:size-3.5"
+      referrerPolicy="no-referrer"
+      onError={() => setFailedUrl(url)}
+    />
+  ) : (
+    <GlobeAltIcon
+      className="size-4 shrink-0 min-[701px]:size-3.5"
+      aria-hidden="true"
+    />
+  )
+}
+
+function BrowserAppLoadingIcon() {
+  const [showSpinner, setShowSpinner] = useState(false)
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => setShowSpinner(true), 200)
+
+    return () => window.clearTimeout(timer)
+  }, [])
+
+  return showSpinner ? (
+    <LoaderCircleIcon
+      className="size-4 shrink-0 text-zinc-500 motion-safe:animate-spin min-[701px]:size-3.5"
+      aria-hidden="true"
+    />
+  ) : (
+    <GlobeAltIcon
+      className="size-4 shrink-0 fill-zinc-500 min-[701px]:size-3.5"
+      aria-hidden="true"
+    />
+  )
+}
+
+type SidebarWorkspaceItem =
+  | {
+      id: string
+      kind: 'terminal'
+      worktreeId: string
+      terminal: TerminalRecord
+    }
+  | {
+      id: string
+      kind: 'app'
+      worktreeId: string
+      app: BrowserApp | WebApp
+    }
+
 export interface WorkspaceTreeProps {
   projects: ProjectRecord[]
   projectsPending: boolean
@@ -357,15 +427,21 @@ export interface WorkspaceTreeProps {
   projectsLoaded: boolean
   activeProject: ProjectRecord | null
   selectedWorktree: WorktreeRecord | null
-  selectedTerminalId: string | null
+  selectedItemId: string | null
+  webAppRuntimeTitles: Record<string, string>
+  browserAppLoading: Record<string, boolean>
+  browserAppFavicons: Record<string, string | null>
   shortcutsBlocked: boolean
   pendingWorktrees: PendingWorktreeCreation[]
   pendingRemovals: Record<string, RemovalStage>
   onRetryProjects: () => void
   onSelectTerminal: (terminal: TerminalRecord) => void
+  onSelectApp: (app: BrowserApp | WebApp) => void
   onCloseTerminal: (terminal: TerminalRecord) => void
+  onCloseApp: (app: BrowserApp | WebApp, trigger?: HTMLElement) => void
   onMakeProjectFromTerminal: (terminal: TerminalRecord) => void
   onReorderTerminals: (worktree: WorktreeRecord, terminalIds: string[]) => void
+  onReorderTools: (worktree: WorktreeRecord, appIds: string[]) => void
   onSelectWorktree: (worktree: WorktreeRecord) => void
   onPrepareRemoval: (
     worktree: WorktreeRecord,
@@ -391,15 +467,21 @@ export function WorkspaceTree({
   projectsLoaded,
   activeProject,
   selectedWorktree,
-  selectedTerminalId,
+  selectedItemId,
+  webAppRuntimeTitles,
+  browserAppLoading,
+  browserAppFavicons,
   shortcutsBlocked,
   pendingWorktrees,
   pendingRemovals,
   onRetryProjects,
   onSelectTerminal: selectTerminal,
+  onSelectApp: selectApp,
   onCloseTerminal: closeTerminal,
+  onCloseApp: closeApp,
   onMakeProjectFromTerminal: makeProjectFromTerminal,
   onReorderTerminals: reorderTerminals,
+  onReorderTools: reorderTools,
   onSelectWorktree: selectWorktree,
   onPrepareRemoval: prepareRemoval,
   onOpenAppDialog,
@@ -411,7 +493,6 @@ export function WorkspaceTree({
     terminalWorkspaceLayouts.getSnapshot,
     terminalWorkspaceLayouts.getSnapshot
   )
-  const { focusedSurface } = useWorkspaceSurfaceFocus()
 
   const [titleWorktree, setTitleWorktree] = useState<WorktreeRecord | null>(
     null
@@ -493,14 +574,16 @@ export function WorkspaceTree({
     })
   )
 
-  const terminalTrees = new Map<
+  const workspaceTrees = new Map<
     string,
     {
-      visibleTerminals: TerminalRecord[]
+      visibleItems: SidebarWorkspaceItem[]
+      allItems: SidebarWorkspaceItem[]
       depths: Map<string, number>
       childCounts: Map<string, number>
       runningDescendants: Map<string, number>
       splitMembers: Map<string, 'first' | 'middle' | 'last'>
+      activeSplitMemberIds: Set<string>
     }
   >()
 
@@ -510,21 +593,51 @@ export function WorkspaceTree({
         worktree.terminals.map((terminal) => [terminal.id, terminal])
       )
 
+      const appsById = new Map(
+        worktree.workspaceItems
+          .filter(
+            (candidate): candidate is BrowserApp | WebApp =>
+              candidate.kind !== 'terminal'
+          )
+          .map((app) => [app.id, app])
+      )
+
+      const itemsById = new Map<string, SidebarWorkspaceItem>()
+
+      for (const terminal of worktree.terminals) {
+        itemsById.set(terminal.id, {
+          id: terminal.id,
+          kind: 'terminal',
+          worktreeId: worktree.id,
+          terminal
+        })
+      }
+
+      for (const app of appsById.values()) {
+        itemsById.set(app.id, {
+          id: app.id,
+          kind: 'app',
+          worktreeId: worktree.id,
+          app
+        })
+      }
+
       const layout = normalizeTerminalWorkspaceLayout(
         terminalWorkspaceLayouts.read(worktree.id),
-        worktree.terminals.map((terminal) => terminal.id)
+        worktreeWorkspaceLeaves(worktree)
       )
 
       const groups = layout.groups.map(terminalIdsInLayoutNode)
       const splitMembers = new Map<string, 'first' | 'middle' | 'last'>()
+      const activeSplitMemberIds = new Set<string>()
       const childGroups = new Map<string, string[][]>()
       const rootGroups: string[][] = []
 
       for (const groupIds of groups) {
-        const parentId =
-          groupIds.length === 1
-            ? terminalsById.get(groupIds[0]!)!.parentTerminalId
-            : null
+        const singleTerminal =
+          groupIds.length === 1 ? terminalsById.get(groupIds[0]!) : undefined
+
+        const parentId = singleTerminal?.parentTerminalId ?? null
 
         if (
           parentId &&
@@ -553,31 +666,31 @@ export function WorkspaceTree({
         let running = 0
         const unvisitedIds = groupIds.filter((id) => !depths.has(id))
 
-        for (const terminalId of unvisitedIds) {
-          depths.set(terminalId, depth)
+        for (const itemId of unvisitedIds) {
+          depths.set(itemId, depth)
 
           if (visible) {
-            visibleIds.push(terminalId)
+            visibleIds.push(itemId)
           }
         }
 
-        for (const terminalId of unvisitedIds) {
-          const children = childGroups.get(terminalId) ?? []
+        for (const itemId of unvisitedIds) {
+          const children = childGroups.get(itemId) ?? []
           let childRunning = 0
 
           for (const child of children) {
             childRunning += visitGroup(
               child,
               depth + 1,
-              visible && !collapsedTerminalIds.has(terminalId)
+              visible && !collapsedTerminalIds.has(itemId)
             )
           }
 
-          childCounts.set(terminalId, children.length)
-          runningDescendants.set(terminalId, childRunning)
+          childCounts.set(itemId, children.length)
+          runningDescendants.set(itemId, childRunning)
+          const terminal = terminalsById.get(itemId)
           running +=
-            childRunning +
-            (terminalsById.get(terminalId)!.status === 'running' ? 1 : 0)
+            childRunning + (terminal && terminal.status === 'running' ? 1 : 0)
         }
 
         return running
@@ -596,9 +709,15 @@ export function WorkspaceTree({
           continue
         }
 
-        groupIds.forEach((terminalId, index) => {
+        if (selectedItemId && groupIds.includes(selectedItemId)) {
+          for (const id of groupIds) {
+            activeSplitMemberIds.add(id)
+          }
+        }
+
+        groupIds.forEach((itemId, index) => {
           splitMembers.set(
-            terminalId,
+            itemId,
             index === 0
               ? 'first'
               : index === groupIds.length - 1
@@ -608,23 +727,67 @@ export function WorkspaceTree({
         })
       }
 
-      terminalTrees.set(worktree.id, {
-        visibleTerminals: visibleIds.map((terminalId) =>
-          terminalsById.get(terminalId)!
-        ),
+      const allItems = groups
+        .flat()
+        .map((id) => itemsById.get(id))
+        .filter((item): item is SidebarWorkspaceItem => item !== undefined)
+
+      workspaceTrees.set(worktree.id, {
+        visibleItems: visibleIds
+          .map((id) => itemsById.get(id))
+          .filter((item): item is SidebarWorkspaceItem => item !== undefined),
+        allItems,
         depths,
         childCounts,
         runningDescendants,
-        splitMembers
+        splitMembers,
+        activeSplitMemberIds
       })
     }
   }
 
   const projectSwitcher = useProjectSwitcher()
 
-  const selectedVisibleTerminals = selectedWorktree
-    ? (terminalTrees.get(selectedWorktree.id)?.visibleTerminals ?? [])
+  const selectedVisibleItems = selectedWorktree
+    ? (workspaceTrees.get(selectedWorktree.id)?.visibleItems ?? [])
     : []
+
+  const selectItem = (item: SidebarWorkspaceItem) => {
+    if (item.kind === 'terminal') {
+      selectTerminal(item.terminal)
+    } else {
+      selectApp(item.app)
+    }
+  }
+
+  const splitItemIntoCurrent = (
+    worktree: WorktreeRecord,
+    item: SidebarWorkspaceItem,
+    direction: TerminalSplitDirection
+  ) => {
+    if (!selectedItemId || selectedItemId === item.id) {
+      return
+    }
+
+    const leaf: WorkspaceLayoutLeaf =
+      item.kind === 'terminal'
+        ? { type: 'terminal', terminalId: item.id }
+        : { type: 'app', appId: item.id }
+
+    terminalWorkspaceLayouts.update(
+      worktree.id,
+      worktreeWorkspaceLeaves(worktree),
+      (layout) => splitTerminalInLayout(layout, selectedItemId, leaf, direction)
+    )
+    selectItem(item)
+  }
+
+  const disconnectItemFromSplit = (worktree: WorktreeRecord, itemId: string) =>
+    terminalWorkspaceLayouts.update(
+      worktree.id,
+      worktreeWorkspaceLeaves(worktree),
+      (layout) => disconnectTerminalFromLayout(layout, itemId)
+    )
 
   useEffect(() => {
     const keydown = (event: KeyboardEvent) => {
@@ -645,7 +808,7 @@ export function WorkspaceTree({
         return
       }
 
-      const count = selectedVisibleTerminals.length
+      const count = selectedVisibleItems.length
 
       if (shortcutsBlocked || projectSwitcher.openRef.current || count < 2) {
         return
@@ -654,8 +817,8 @@ export function WorkspaceTree({
       event.preventDefault()
       event.stopPropagation()
 
-      const selectedIndex = selectedVisibleTerminals.findIndex(
-        (terminal) => terminal.id === selectedTerminalId
+      const selectedIndex = selectedVisibleItems.findIndex(
+        (item) => item.id === selectedItemId
       )
 
       const nextIndex =
@@ -665,7 +828,7 @@ export function WorkspaceTree({
             : count - 1
           : (selectedIndex + offset + count) % count
 
-      selectTerminal(selectedVisibleTerminals[nextIndex]!)
+      selectItem(selectedVisibleItems[nextIndex]!)
     }
 
     document.addEventListener('keydown', keydown, true)
@@ -917,31 +1080,348 @@ export function WorkspaceTree({
                             'ml-[1.375rem] min-[701px]:ml-5'
                         )
                       )}
-                      aria-label={`${worktree.name} terminal tabs`}
+                      aria-label={`${worktree.name} workspace items`}
                     >
                       <ReorderableItems
                         items={
-                          terminalTrees.get(worktree.id)?.visibleTerminals ??
-                          worktree.terminals
+                          workspaceTrees.get(worktree.id)?.visibleItems ?? []
                         }
                         orientation="vertical"
-                        onReorder={(terminalIds) =>
-                          reorderTerminals(worktree, [
-                            ...terminalIds,
-                            ...worktree.terminals
-                              .map((terminal) => terminal.id)
-                              .filter((id) => !terminalIds.includes(id))
-                          ])
+                        onReorder={(visibleOrderedIds) => {
+                          const tree = workspaceTrees.get(worktree.id)
+
+                          const allIds =
+                            tree?.allItems.map((item) => item.id) ?? []
+
+                          const fullOrderedIds = [
+                            ...visibleOrderedIds,
+                            ...allIds.filter(
+                              (id) => !visibleOrderedIds.includes(id)
+                            )
+                          ]
+
+                          terminalWorkspaceLayouts.update(
+                            worktree.id,
+                            worktreeWorkspaceLeaves(worktree),
+                            (layout) =>
+                              reorderWorkspaceLayout(layout, fullOrderedIds)
+                          )
+
+                          const terminalIdSet = new Set(
+                            worktree.terminals.map((terminal) => terminal.id)
+                          )
+
+                          const nextTerminalIds = fullOrderedIds.filter((id) =>
+                            terminalIdSet.has(id)
+                          )
+
+                          const currentTerminalIds = worktree.terminals.map(
+                            (terminal) => terminal.id
+                          )
+
+                          if (
+                            nextTerminalIds.length ===
+                              currentTerminalIds.length &&
+                            nextTerminalIds.some(
+                              (id, index) => id !== currentTerminalIds[index]
+                            )
+                          ) {
+                            reorderTerminals(worktree, nextTerminalIds)
+                          }
+
+                          const currentAppIds = worktree.workspaceItems
+                            .filter(
+                              (candidate) => candidate.kind !== 'terminal'
+                            )
+                            .map((candidate) => candidate.id)
+
+                          const appIdSet = new Set(currentAppIds)
+
+                          const nextAppIds = fullOrderedIds.filter((id) =>
+                            appIdSet.has(id)
+                          )
+
+                          if (
+                            nextAppIds.length === currentAppIds.length &&
+                            nextAppIds.some(
+                              (id, index) => id !== currentAppIds[index]
+                            )
+                          ) {
+                            reorderTools(worktree, nextAppIds)
+                          }
+                        }}
+                        onDragMove={(item, clientX, clientY) =>
+                          terminalLayoutDrag.update(
+                            item satisfies WorkspaceDragItem,
+                            clientX,
+                            clientY
+                          )
                         }
-                        onDragMove={(terminal, clientX, clientY) =>
-                          terminalLayoutDrag.update(terminal, clientX, clientY)
-                        }
-                        onDragEnd={(terminal, clientX, clientY) =>
-                          terminalLayoutDrag.finish(terminal, clientX, clientY)
+                        onDragEnd={(item, clientX, clientY) =>
+                          terminalLayoutDrag.finish(
+                            item satisfies WorkspaceDragItem,
+                            clientX,
+                            clientY
+                          )
                         }
                         onDragCancel={() => terminalLayoutDrag.cancel()}
                       >
-                        {(terminal, itemProps, handleProps) => {
+                        {(item, itemProps, handleProps) => {
+                          const workspaceTree = workspaceTrees.get(worktree.id)
+                          const visibleItems = workspaceTree?.visibleItems ?? []
+                          const visibleIndex = visibleItems.indexOf(item)
+
+                          const shortcutIndex =
+                            selectedWorktree?.id === worktree.id &&
+                            visibleIndex >= 0 &&
+                            visibleIndex < 9
+                              ? visibleIndex + 1
+                              : null
+
+                          const splitMember = workspaceTree?.splitMembers.get(
+                            item.id
+                          )
+
+                          const inActiveSplit =
+                            workspaceTree?.activeSplitMemberIds.has(item.id) ??
+                            false
+
+                          const canSplitWithCurrent =
+                            selectedWorktree?.id === worktree.id &&
+                            selectedItemId !== null &&
+                            selectedItemId !== item.id &&
+                            !inActiveSplit
+
+                          const isSelected = selectedItemId === item.id
+
+                          const depth = workspaceTree?.depths.get(item.id) ?? 0
+
+                          const childCount =
+                            workspaceTree?.childCounts.get(item.id) ?? 0
+
+                          const childrenCollapsed = collapsedTerminalIds.has(
+                            item.id
+                          )
+
+                          const runningChildren =
+                            workspaceTree?.runningDescendants.get(item.id) ?? 0
+
+                          if (item.kind === 'app') {
+                            const { app } = item
+
+                            const title =
+                              app.kind === 'web'
+                                ? (webAppRuntimeTitles[app.id] ?? app.title)
+                                : app.title
+
+                            const isBrowserLoading =
+                              app.kind === 'browser' &&
+                              Boolean(browserAppLoading[app.id])
+
+                            const favicon =
+                              app.kind === 'browser'
+                                ? (browserAppFavicons[app.id] ?? null)
+                                : null
+
+                            return (
+                              <SidebarMenuSubItem
+                                key={app.id}
+                                {...itemProps}
+                                style={{
+                                  ...itemProps.style,
+                                  marginLeft: `${depth * 0.875}rem`
+                                }}
+                                className={cn(
+                                  'group/terminal relative min-w-0',
+                                  splitMember && 'terminal-split-tree-member',
+                                  splitMember === 'first' &&
+                                    'terminal-split-tree-first',
+                                  splitMember === 'last' &&
+                                    'terminal-split-tree-last'
+                                )}
+                              >
+                                <ContextMenu>
+                                  <ContextMenuTrigger asChild>
+                                    <SidebarMenuSubButton
+                                      asChild
+                                      isActive={isSelected}
+                                    >
+                                      <Button
+                                        variant="ghost"
+                                        type="button"
+                                        className={cn(
+                                          'terminal-row grid h-auto min-h-8 max-[700px]:h-auto w-full min-w-0 grid-cols-[1rem_minmax(0,1fr)_2rem] gap-1.5 rounded-md px-2 py-1 text-left text-[0.8125rem]/4 font-normal min-[701px]:min-h-7 min-[701px]:grid-cols-[1rem_minmax(0,1fr)_1.75rem] min-[701px]:gap-1.5 min-[701px]:py-0 min-[701px]:text-[0.8125rem]/4',
+                                          isSelected
+                                            ? 'selected bg-accent-400/12! text-accent-50 active:bg-accent-400/18!'
+                                            : 'text-zinc-400 hover:bg-white/3 hover:text-zinc-200'
+                                        )}
+                                        onClick={() => selectApp(app)}
+                                        onMouseDown={(event) => {
+                                          // EXTERNAL: A pointer click on iPadOS blurs focus mid-switch.
+                                          event.preventDefault()
+                                        }}
+                                        onAuxClick={(event) => {
+                                          if (event.button !== 1) {
+                                            return
+                                          }
+
+                                          event.preventDefault()
+                                          closeApp(app)
+                                        }}
+                                        aria-label={`${title}, ${app.kind === 'browser' ? 'browser tab' : 'web app'}`}
+                                        aria-keyshortcuts={[
+                                          shortcutIndex
+                                            ? `Meta+${shortcutIndex}`
+                                            : null,
+                                          usesMacKeyboard
+                                            ? 'Meta+Shift+ArrowUp Meta+Shift+ArrowDown'
+                                            : 'Control+Shift+ArrowUp Control+Shift+ArrowDown'
+                                        ]
+                                          .filter(Boolean)
+                                          .join(' ')}
+                                        {...handleProps}
+                                      >
+                                        {app.kind === 'browser' ? (
+                                          isBrowserLoading ? (
+                                            <BrowserAppLoadingIcon />
+                                          ) : (
+                                            <BrowserAppFavicon url={favicon} />
+                                          )
+                                        ) : (
+                                          <WebAppIcon
+                                            icon={null}
+                                            className="size-4! min-[701px]:size-3.5!"
+                                          />
+                                        )}
+                                        <span
+                                          className="truncate"
+                                          aria-hidden="true"
+                                        >
+                                          <bdi dir="ltr">{title}</bdi>
+                                        </span>
+                                        <span aria-hidden="true" />
+                                      </Button>
+                                    </SidebarMenuSubButton>
+                                  </ContextMenuTrigger>
+                                  <div className="absolute inset-y-0 right-0 z-10 flex items-center opacity-0 group-hover/terminal:opacity-100 group-focus-within/terminal:opacity-100 max-[700px]:opacity-100">
+                                    {splitMember ? (
+                                      <SidebarAction
+                                        label={`Disconnect ${title} from split`}
+                                        tooltipSide="right"
+                                        tooltip="Disconnect from split"
+                                        className="text-zinc-500 hover:bg-transparent hover:text-zinc-200 active:bg-transparent max-[700px]:hidden"
+                                        onClick={() =>
+                                          disconnectItemFromSplit(
+                                            worktree,
+                                            app.id
+                                          )
+                                        }
+                                      >
+                                        <LinkSlashIcon />
+                                      </SidebarAction>
+                                    ) : canSplitWithCurrent ? (
+                                      <SidebarAction
+                                        label={`Split ${title} right`}
+                                        tooltipSide="right"
+                                        tooltip="Split right"
+                                        className="text-zinc-500 hover:bg-transparent hover:text-zinc-200 active:bg-transparent max-[700px]:hidden"
+                                        onClick={() =>
+                                          splitItemIntoCurrent(
+                                            worktree,
+                                            item,
+                                            'right'
+                                          )
+                                        }
+                                      >
+                                        <Columns2Icon />
+                                      </SidebarAction>
+                                    ) : null}
+                                    <SidebarAction
+                                      label={`Close ${title}`}
+                                      tooltipSide="right"
+                                      tooltip={
+                                        app.kind === 'browser'
+                                          ? 'Close browser tab'
+                                          : 'Close app'
+                                      }
+                                      className="text-zinc-500 hover:bg-transparent hover:text-zinc-200 active:bg-transparent"
+                                      onClick={(trigger) =>
+                                        closeApp(app, trigger)
+                                      }
+                                    >
+                                      <XMarkIcon />
+                                    </SidebarAction>
+                                  </div>
+                                  <ContextMenuContent>
+                                    <ContextMenuGroup>
+                                      {canSplitWithCurrent ? (
+                                        <>
+                                          <ContextMenuItem
+                                            onSelect={() =>
+                                              splitItemIntoCurrent(
+                                                worktree,
+                                                item,
+                                                'right'
+                                              )
+                                            }
+                                          >
+                                            <Columns2Icon />
+                                            Split right
+                                          </ContextMenuItem>
+                                          <ContextMenuItem
+                                            onSelect={() =>
+                                              splitItemIntoCurrent(
+                                                worktree,
+                                                item,
+                                                'down'
+                                              )
+                                            }
+                                          >
+                                            <Rows2Icon />
+                                            Split down
+                                          </ContextMenuItem>
+                                        </>
+                                      ) : null}
+                                      {splitMember ? (
+                                        <ContextMenuItem
+                                          onSelect={() =>
+                                            disconnectItemFromSplit(
+                                              worktree,
+                                              app.id
+                                            )
+                                          }
+                                        >
+                                          <LinkSlashIcon />
+                                          Disconnect from split
+                                        </ContextMenuItem>
+                                      ) : null}
+                                      <ContextMenuItem
+                                        onSelect={() => copyText(app.id)}
+                                      >
+                                        <DocumentDuplicateIcon />
+                                        Copy app ID
+                                      </ContextMenuItem>
+                                    </ContextMenuGroup>
+                                    <ContextMenuSeparator />
+                                    <ContextMenuGroup>
+                                      <ContextMenuItem
+                                        variant="destructive"
+                                        onSelect={() => closeApp(app)}
+                                      >
+                                        <XMarkIcon />
+                                        {app.kind === 'browser'
+                                          ? 'Close browser tab'
+                                          : 'Close app'}
+                                      </ContextMenuItem>
+                                    </ContextMenuGroup>
+                                  </ContextMenuContent>
+                                </ContextMenu>
+                              </SidebarMenuSubItem>
+                            )
+                          }
+
+                          const { terminal } = item
+
                           const title = terminalTitleInTree(
                             terminalDisplayTitle(
                               runtimeTitles.get(terminal.id),
@@ -975,35 +1455,6 @@ export function WorkspaceTree({
                             .filter(Boolean)
                             .join(', ')
 
-                          const serverIndex =
-                            worktree.terminals.indexOf(terminal)
-
-                          const shortcutIndex =
-                            selectedWorktree?.id === worktree.id &&
-                            serverIndex < 9
-                              ? serverIndex + 1
-                              : null
-
-                          const terminalTree = terminalTrees.get(worktree.id)
-
-                          const splitMember = terminalTree?.splitMembers.get(
-                            terminal.id
-                          )
-
-                          const depth =
-                            terminalTree?.depths.get(terminal.id) ?? 0
-
-                          const childCount =
-                            terminalTree?.childCounts.get(terminal.id) ?? 0
-
-                          const childrenCollapsed = collapsedTerminalIds.has(
-                            terminal.id
-                          )
-
-                          const runningChildren =
-                            terminalTree?.runningDescendants.get(terminal.id) ??
-                            0
-
                           return (
                             <SidebarMenuSubItem
                               key={terminal.id}
@@ -1025,9 +1476,7 @@ export function WorkspaceTree({
                                 <ContextMenuTrigger asChild>
                                   <SidebarMenuSubButton
                                     asChild
-                                    isActive={
-                                      selectedTerminalId === terminal.id
-                                    }
+                                    isActive={isSelected}
                                   >
                                     <Button
                                       variant="ghost"
@@ -1036,7 +1485,7 @@ export function WorkspaceTree({
                                         'terminal-row grid h-auto min-h-8 max-[700px]:h-auto w-full min-w-0 grid-cols-[1rem_minmax(0,1fr)_2rem] gap-1.5 rounded-md px-2 py-1 text-left text-[0.8125rem]/4 font-normal min-[701px]:min-h-7 min-[701px]:grid-cols-[1rem_minmax(0,1fr)_1.75rem] min-[701px]:gap-1.5 min-[701px]:py-0 min-[701px]:text-[0.8125rem]/4',
                                         childCount > 0 &&
                                           'grid-cols-[1rem_minmax(0,1fr)_4.25rem] min-[701px]:grid-cols-[1rem_minmax(0,1fr)_3.75rem]',
-                                        selectedTerminalId === terminal.id
+                                        isSelected
                                           ? 'selected bg-accent-400/12! text-accent-50 active:bg-accent-400/18!'
                                           : 'text-zinc-400 hover:bg-white/3 hover:text-zinc-200'
                                       )}
@@ -1055,7 +1504,6 @@ export function WorkspaceTree({
                                       }}
                                       aria-label={`${title}, ${status}`}
                                       aria-keyshortcuts={[
-                                        focusedSurface === 'terminal' &&
                                         shortcutIndex
                                           ? `Meta+${shortcutIndex}`
                                           : null,
@@ -1097,7 +1545,13 @@ export function WorkspaceTree({
                                   </SidebarMenuSubButton>
                                 </ContextMenuTrigger>
                                 {childCount > 0 ? (
-                                  <div className="absolute inset-y-0 right-8 z-10 flex items-center min-[701px]:right-6">
+                                  <div
+                                    className={cn(
+                                      'absolute inset-y-0 right-8 z-10 flex items-center min-[701px]:right-6',
+                                      (splitMember || canSplitWithCurrent) &&
+                                        'min-[701px]:group-hover/terminal:right-12 min-[701px]:group-focus-within/terminal:right-12'
+                                    )}
+                                  >
                                     <SidebarAction
                                       label={`${childrenCollapsed ? 'Show' : 'Hide'} ${childCount} ${childCount === 1 ? 'terminal' : 'terminals'} started by ${title}`}
                                       tooltipSide="right"
@@ -1126,6 +1580,38 @@ export function WorkspaceTree({
                                   </div>
                                 ) : null}
                                 <div className="absolute inset-y-0 right-0 z-10 flex items-center opacity-0 group-hover/terminal:opacity-100 group-focus-within/terminal:opacity-100 max-[700px]:opacity-100">
+                                  {splitMember ? (
+                                    <SidebarAction
+                                      label={`Disconnect ${title} from split`}
+                                      tooltipSide="right"
+                                      tooltip="Disconnect from split"
+                                      className="text-zinc-500 hover:bg-transparent hover:text-zinc-200 active:bg-transparent max-[700px]:hidden"
+                                      onClick={() =>
+                                        disconnectItemFromSplit(
+                                          worktree,
+                                          terminal.id
+                                        )
+                                      }
+                                    >
+                                      <LinkSlashIcon />
+                                    </SidebarAction>
+                                  ) : canSplitWithCurrent ? (
+                                    <SidebarAction
+                                      label={`Split ${title} right`}
+                                      tooltipSide="right"
+                                      tooltip="Split right"
+                                      className="text-zinc-500 hover:bg-transparent hover:text-zinc-200 active:bg-transparent max-[700px]:hidden"
+                                      onClick={() =>
+                                        splitItemIntoCurrent(
+                                          worktree,
+                                          item,
+                                          'right'
+                                        )
+                                      }
+                                    >
+                                      <Columns2Icon />
+                                    </SidebarAction>
+                                  ) : null}
                                   <SidebarAction
                                     label={`Close ${title}`}
                                     tooltipSide="right"
@@ -1138,19 +1624,40 @@ export function WorkspaceTree({
                                 </div>
                                 <ContextMenuContent>
                                   <ContextMenuGroup>
+                                    {canSplitWithCurrent ? (
+                                      <>
+                                        <ContextMenuItem
+                                          onSelect={() =>
+                                            splitItemIntoCurrent(
+                                              worktree,
+                                              item,
+                                              'right'
+                                            )
+                                          }
+                                        >
+                                          <Columns2Icon />
+                                          Split right
+                                        </ContextMenuItem>
+                                        <ContextMenuItem
+                                          onSelect={() =>
+                                            splitItemIntoCurrent(
+                                              worktree,
+                                              item,
+                                              'down'
+                                            )
+                                          }
+                                        >
+                                          <Rows2Icon />
+                                          Split down
+                                        </ContextMenuItem>
+                                      </>
+                                    ) : null}
                                     {splitMember ? (
                                       <ContextMenuItem
                                         onSelect={() =>
-                                          terminalWorkspaceLayouts.update(
-                                            worktree.id,
-                                            worktree.terminals.map(
-                                              (candidate) => candidate.id
-                                            ),
-                                            (layout) =>
-                                              disconnectTerminalFromLayout(
-                                                layout,
-                                                terminal.id
-                                              )
+                                          disconnectItemFromSplit(
+                                            worktree,
+                                            terminal.id
                                           )
                                         }
                                       >
@@ -1211,7 +1718,8 @@ export function WorkspaceTree({
                         }}
                       </ReorderableItems>
                     </SidebarMenuSub>
-                    {project.kind === 'folder' || !worktree.terminals.length ? (
+                    {project.kind === 'folder' ||
+                    !(workspaceTrees.get(worktree.id)?.allItems.length ?? 0) ? (
                       <SidebarMenuButton asChild>
                         <Button
                           type="button"

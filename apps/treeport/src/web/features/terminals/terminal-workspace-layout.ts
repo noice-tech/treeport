@@ -1,12 +1,20 @@
 import { z } from 'zod'
+import type { WorktreeRecord } from '#protocol/worktree'
 
 export type TerminalSplitDirection = 'left' | 'right' | 'up' | 'down'
 
-export type TerminalWorkspaceLayoutNode =
+export type WorkspaceLayoutLeaf =
   | {
       type: 'terminal'
       terminalId: string
     }
+  | {
+      type: 'app'
+      appId: string
+    }
+
+export type TerminalWorkspaceLayoutNode =
+  | WorkspaceLayoutLeaf
   | {
       type: 'split'
       orientation: 'horizontal' | 'vertical'
@@ -19,9 +27,49 @@ export interface TerminalWorkspaceLayout {
   readonly groups: readonly TerminalWorkspaceLayoutNode[]
 }
 
+export interface WorkspacePaneRect {
+  left: number
+  top: number
+  width: number
+  height: number
+}
+
 const DEFAULT_RATIO = 50
 const LAYOUT_STORAGE_PREFIX = 'treeport-terminal-workspace-v1:'
-const MAX_TERMINALS = 64
+const MAX_ITEMS = 128
+
+function workspaceLayoutLeafId(leaf: WorkspaceLayoutLeaf): string {
+  return leaf.type === 'terminal' ? leaf.terminalId : leaf.appId
+}
+
+export function worktreeWorkspaceLeaves(
+  worktree: WorktreeRecord
+): WorkspaceLayoutLeaf[] {
+  const terminalIds = new Set(worktree.terminals.map((terminal) => terminal.id))
+  const seen = new Set<string>()
+  const leaves: WorkspaceLayoutLeaf[] = []
+
+  for (const item of worktree.workspaceItems) {
+    if (item.kind === 'terminal') {
+      if (terminalIds.has(item.terminalId) && !seen.has(item.terminalId)) {
+        seen.add(item.terminalId)
+        leaves.push({ type: 'terminal', terminalId: item.terminalId })
+      }
+    } else if (!seen.has(item.id)) {
+      seen.add(item.id)
+      leaves.push({ type: 'app', appId: item.id })
+    }
+  }
+
+  for (const terminal of worktree.terminals) {
+    if (!seen.has(terminal.id)) {
+      seen.add(terminal.id)
+      leaves.push({ type: 'terminal', terminalId: terminal.id })
+    }
+  }
+
+  return leaves
+}
 
 const terminalWorkspaceLayoutNodeSchema: z.ZodType<TerminalWorkspaceLayoutNode> =
   z.lazy(() =>
@@ -29,6 +77,10 @@ const terminalWorkspaceLayoutNodeSchema: z.ZodType<TerminalWorkspaceLayoutNode> 
       z.object({
         type: z.literal('terminal'),
         terminalId: z.string().min(1).max(128)
+      }),
+      z.object({
+        type: z.literal('app'),
+        appId: z.string().min(1).max(128)
       }),
       z.object({
         type: z.literal('split'),
@@ -42,14 +94,13 @@ const terminalWorkspaceLayoutNodeSchema: z.ZodType<TerminalWorkspaceLayoutNode> 
 
 const terminalWorkspaceLayoutSchema = z
   .object({
-    groups: z.array(terminalWorkspaceLayoutNodeSchema).max(MAX_TERMINALS)
+    groups: z.array(terminalWorkspaceLayoutNodeSchema).max(MAX_ITEMS)
   })
   .refine(({ groups }) => {
-    const terminalIds = groups.flatMap(terminalIdsInLayoutNode)
+    const itemIds = groups.flatMap(terminalIdsInLayoutNode)
 
     return (
-      terminalIds.length <= MAX_TERMINALS &&
-      terminalIds.length === new Set(terminalIds).size
+      itemIds.length <= MAX_ITEMS && itemIds.length === new Set(itemIds).size
     )
   })
 
@@ -112,12 +163,12 @@ class TerminalWorkspaceLayoutStore {
 
   update(
     worktreeId: string,
-    availableTerminalIds: readonly string[],
+    availableItems: readonly WorkspaceLayoutLeaf[],
     transform: (layout: TerminalWorkspaceLayout) => TerminalWorkspaceLayout
   ): void {
     const current = normalizeTerminalWorkspaceLayout(
       this.read(worktreeId),
-      availableTerminalIds
+      availableItems
     )
 
     this.write(worktreeId, transform(current))
@@ -153,32 +204,38 @@ export const terminalWorkspaceLayouts = new TerminalWorkspaceLayoutStore()
 export function terminalIdsInLayoutNode(
   node: TerminalWorkspaceLayoutNode
 ): string[] {
-  return node.type === 'terminal'
-    ? [node.terminalId]
-    : [
+  return node.type === 'split'
+    ? [
         ...terminalIdsInLayoutNode(node.first),
         ...terminalIdsInLayoutNode(node.second)
       ]
+    : [workspaceLayoutLeafId(node)]
 }
 
 export function normalizeTerminalWorkspaceLayout(
   layout: TerminalWorkspaceLayout | null,
-  availableTerminalIds: readonly string[]
+  availableItems: readonly WorkspaceLayoutLeaf[]
 ): TerminalWorkspaceLayout {
-  const available = new Set(availableTerminalIds)
+  const availableById = new Map(
+    availableItems.map((leaf) => [workspaceLayoutLeafId(leaf), leaf])
+  )
+
   const seen = new Set<string>()
 
   const normalizeNode = (
     node: TerminalWorkspaceLayoutNode
   ): TerminalWorkspaceLayoutNode | null => {
-    if (node.type === 'terminal') {
-      if (!available.has(node.terminalId) || seen.has(node.terminalId)) {
+    if (node.type !== 'split') {
+      const id = workspaceLayoutLeafId(node)
+      const current = availableById.get(id)
+
+      if (!current || current.type !== node.type || seen.has(id)) {
         return null
       }
 
-      seen.add(node.terminalId)
+      seen.add(id)
 
-      return node
+      return current
     }
 
     const first = normalizeNode(node.first)
@@ -191,43 +248,54 @@ export function normalizeTerminalWorkspaceLayout(
     .map(normalizeNode)
     .filter((group): group is TerminalWorkspaceLayoutNode => group !== null)
 
-  for (const terminalId of availableTerminalIds) {
-    if (!seen.has(terminalId)) {
-      groups.push({ type: 'terminal', terminalId })
+  for (const leaf of availableItems) {
+    const id = workspaceLayoutLeafId(leaf)
+
+    if (!seen.has(id)) {
+      seen.add(id)
+      groups.push(leaf)
     }
   }
 
   return { groups }
 }
 
-function removeTerminalFromNode(
+function findLeafInNode(
   node: TerminalWorkspaceLayoutNode,
-  terminalId: string
-): TerminalWorkspaceLayoutNode | null {
-  if (node.type === 'terminal') {
-    return node.terminalId === terminalId ? null : node
+  itemId: string
+): WorkspaceLayoutLeaf | null {
+  if (node.type !== 'split') {
+    return workspaceLayoutLeafId(node) === itemId ? node : null
   }
 
-  const first = removeTerminalFromNode(node.first, terminalId)
-  const second = removeTerminalFromNode(node.second, terminalId)
+  return (
+    findLeafInNode(node.first, itemId) ?? findLeafInNode(node.second, itemId)
+  )
+}
+
+function removeItemFromNode(
+  node: TerminalWorkspaceLayoutNode,
+  itemId: string
+): TerminalWorkspaceLayoutNode | null {
+  if (node.type !== 'split') {
+    return workspaceLayoutLeafId(node) === itemId ? null : node
+  }
+
+  const first = removeItemFromNode(node.first, itemId)
+  const second = removeItemFromNode(node.second, itemId)
 
   return first && second ? { ...node, first, second } : (first ?? second)
 }
 
-function insertTerminalAtTarget(
+function insertItemAtTarget(
   node: TerminalWorkspaceLayoutNode,
-  targetTerminalId: string,
-  terminalId: string,
+  targetItemId: string,
+  leaf: WorkspaceLayoutLeaf,
   direction: TerminalSplitDirection
 ): TerminalWorkspaceLayoutNode {
-  if (node.type === 'terminal') {
-    if (node.terminalId !== targetTerminalId) {
+  if (node.type !== 'split') {
+    if (workspaceLayoutLeafId(node) !== targetItemId) {
       return node
-    }
-
-    const terminal: TerminalWorkspaceLayoutNode = {
-      type: 'terminal',
-      terminalId
     }
 
     const orientation =
@@ -239,34 +307,24 @@ function insertTerminalAtTarget(
       type: 'split',
       orientation,
       ratio: DEFAULT_RATIO,
-      first: before ? terminal : node,
-      second: before ? node : terminal
+      first: before ? leaf : node,
+      second: before ? node : leaf
     }
   }
 
   return {
     ...node,
-    first: insertTerminalAtTarget(
-      node.first,
-      targetTerminalId,
-      terminalId,
-      direction
-    ),
-    second: insertTerminalAtTarget(
-      node.second,
-      targetTerminalId,
-      terminalId,
-      direction
-    )
+    first: insertItemAtTarget(node.first, targetItemId, leaf, direction),
+    second: insertItemAtTarget(node.second, targetItemId, leaf, direction)
   }
 }
 
 export function disconnectTerminalFromLayout(
   layout: TerminalWorkspaceLayout,
-  terminalId: string
+  itemId: string
 ): TerminalWorkspaceLayout {
   const groupIndex = layout.groups.findIndex((group) =>
-    terminalIdsInLayoutNode(group).includes(terminalId)
+    terminalIdsInLayoutNode(group).includes(itemId)
   )
 
   const group = layout.groups[groupIndex]
@@ -275,36 +333,69 @@ export function disconnectTerminalFromLayout(
     return layout
   }
 
-  const remaining = removeTerminalFromNode(group, terminalId)
+  const leaf = findLeafInNode(group, itemId)
+  const remaining = removeItemFromNode(group, itemId)
 
-  if (!remaining) {
+  if (!leaf || !remaining) {
     return layout
   }
 
   const groups = [...layout.groups]
-  groups.splice(groupIndex, 1, remaining, { type: 'terminal', terminalId })
+  groups.splice(groupIndex, 1, remaining, leaf)
 
   return { groups }
 }
 
 export function splitTerminalInLayout(
   layout: TerminalWorkspaceLayout,
-  targetTerminalId: string,
-  terminalId: string,
+  targetItemId: string,
+  leaf: WorkspaceLayoutLeaf,
   direction: TerminalSplitDirection
 ): TerminalWorkspaceLayout {
-  if (targetTerminalId === terminalId) {
+  const itemId = workspaceLayoutLeafId(leaf)
+
+  if (targetItemId === itemId) {
     return layout
   }
 
   const groups = layout.groups
-    .map((group) => removeTerminalFromNode(group, terminalId))
+    .map((group) => removeItemFromNode(group, itemId))
     .filter((group): group is TerminalWorkspaceLayoutNode => group !== null)
 
   return {
     groups: groups.map((group) =>
-      insertTerminalAtTarget(group, targetTerminalId, terminalId, direction)
+      insertItemAtTarget(group, targetItemId, leaf, direction)
     )
+  }
+}
+
+export function reorderWorkspaceLayout(
+  layout: TerminalWorkspaceLayout,
+  orderedItemIds: readonly string[]
+): TerminalWorkspaceLayout {
+  const rankById = new Map(
+    orderedItemIds.map((itemId, index) => [itemId, index])
+  )
+
+  const groupRank = (group: TerminalWorkspaceLayoutNode, fallback: number) => {
+    let best = Number.POSITIVE_INFINITY
+
+    for (const itemId of terminalIdsInLayoutNode(group)) {
+      const rank = rankById.get(itemId)
+
+      if (rank !== undefined && rank < best) {
+        best = rank
+      }
+    }
+
+    return Number.isFinite(best) ? best : orderedItemIds.length + fallback
+  }
+
+  return {
+    groups: layout.groups
+      .map((group, index) => ({ group, rank: groupRank(group, index), index }))
+      .sort((left, right) => left.rank - right.rank || left.index - right.index)
+      .map((entry) => entry.group)
   }
 }
 
@@ -313,7 +404,7 @@ export function updateTerminalSplitRatio(
   path: readonly number[],
   ratio: number
 ): TerminalWorkspaceLayoutNode {
-  if (!path.length || node.type === 'terminal') {
+  if (!path.length || node.type !== 'split') {
     return node.type === 'split' ? { ...node, ratio } : node
   }
 
@@ -322,4 +413,51 @@ export function updateTerminalSplitRatio(
   return side === 0
     ? { ...node, first: updateTerminalSplitRatio(node.first, rest, ratio) }
     : { ...node, second: updateTerminalSplitRatio(node.second, rest, ratio) }
+}
+
+export function layoutPaneRects(
+  node: TerminalWorkspaceLayoutNode,
+  bounds: WorkspacePaneRect = { left: 0, top: 0, width: 100, height: 100 }
+): Map<string, WorkspacePaneRect> {
+  if (node.type !== 'split') {
+    return new Map([[workspaceLayoutLeafId(node), bounds]])
+  }
+
+  const firstBounds: WorkspacePaneRect =
+    node.orientation === 'vertical'
+      ? {
+          left: bounds.left,
+          top: bounds.top,
+          width: (bounds.width * node.ratio) / 100,
+          height: bounds.height
+        }
+      : {
+          left: bounds.left,
+          top: bounds.top,
+          width: bounds.width,
+          height: (bounds.height * node.ratio) / 100
+        }
+
+  const secondBounds: WorkspacePaneRect =
+    node.orientation === 'vertical'
+      ? {
+          left: bounds.left + firstBounds.width,
+          top: bounds.top,
+          width: bounds.width - firstBounds.width,
+          height: bounds.height
+        }
+      : {
+          left: bounds.left,
+          top: bounds.top + firstBounds.height,
+          width: bounds.width,
+          height: bounds.height - firstBounds.height
+        }
+
+  const rects = layoutPaneRects(node.first, firstBounds)
+
+  for (const [id, rect] of layoutPaneRects(node.second, secondBounds)) {
+    rects.set(id, rect)
+  }
+
+  return rects
 }

@@ -48,17 +48,17 @@ import {
 import { LaunchersDialog } from './features/launchers/launchers-dialog'
 import { SettingsMenu } from './features/settings/settings-menu'
 import { NewAppDialog } from './features/apps/new-app-dialog'
-import { useToolPicker } from './features/apps/tool-picker-context'
-import { useWorkspaceSurfaceFocus } from './features/apps/workspace-surface-focus-context'
-import {
-  AppsPanelToggle,
-  WorktreeAppsPanel
-} from './features/apps/worktree-apps-panel'
 import {
   TerminalWorkspace,
   useTerminalWorkflows
 } from './features/terminals/terminal-workspace'
-import type { TerminalSplitDirection } from './features/terminals/terminal-workspace-layout'
+import {
+  normalizeTerminalWorkspaceLayout,
+  terminalIdsInLayoutNode,
+  terminalWorkspaceLayouts,
+  worktreeWorkspaceLeaves,
+  type TerminalSplitDirection
+} from './features/terminals/terminal-workspace-layout'
 import { CreateWorktreeDialog } from './features/worktrees/create-worktree-dialog'
 import { RemoveWorktreeDialog } from './features/worktrees/remove-worktree-dialog'
 import {
@@ -97,7 +97,6 @@ import { ForceSpecificCursor } from './force-specific-cursor'
 import { terminalSessions } from './terminal-session'
 import { WorkspaceWindowTitle } from './workspace-window-title'
 import { errorDetails } from './error-message'
-import { cn } from './lib/utils'
 import { browserTrace, newBrowserCorrelationId } from './agent-tracing'
 
 import { LoadingFallback } from './loading-fallback'
@@ -114,8 +113,6 @@ const WebAppWorkspace = lazy(() =>
     default: module.WebAppWorkspace
   }))
 )
-
-const APPS_PANEL_OPEN_STORAGE_PREFIX = 'treeport-tool-pane-open:'
 
 type CloseAppReason =
   | 'browser-before-unload'
@@ -158,15 +155,6 @@ export default function App() {
 }
 
 function WorkspaceApp() {
-  const { dismiss: dismissToolPicker } = useToolPicker()
-
-  const {
-    focusedSurface,
-    focusedSurfaceRef,
-    focusSurface,
-    restoreEmptyToolFocus
-  } = useWorkspaceSurfaceFocus()
-
   const desktopBridge = window.treeportDesktop
   const navigateToWorkspace = useWorkspaceNavigate()
   const queryClient = useQueryClient()
@@ -225,6 +213,7 @@ function WorkspaceApp() {
 
   const selectedTerminalId = selectedTerminal?.id ?? null
   const selectedApp = workspaceResolution?.selection.app ?? null
+  const selectedItemId = selectedApp?.id ?? selectedTerminalId
   const activeProject = selectedProject
 
   const {
@@ -258,60 +247,9 @@ function WorkspaceApp() {
     () => new Set()
   )
 
-  const [appsPanelOpenByWorktree, setAppsPanelOpenByWorktree] = useState<
-    Record<string, boolean>
-  >({})
-
-  const [fullViewWorktreeId, setFullViewWorktreeId] = useState<string | null>(
-    null
-  )
-
-  if (
-    fullViewWorktreeId !== null &&
-    fullViewWorktreeId !== selectedWorktree?.id
-  ) {
-    setFullViewWorktreeId(null)
-  }
-
-  const setAppsPanelOpen = (worktreeId: string, open: boolean) => {
-    setAppsPanelOpenByWorktree((current) =>
-      current[worktreeId] === open
-        ? current
-        : { ...current, [worktreeId]: open }
-    )
-    localStorage.setItem(
-      `${APPS_PANEL_OPEN_STORAGE_PREFIX}${worktreeId}`,
-      String(open)
-    )
-  }
-
-  const appsPanelOpen = selectedWorktree
-    ? (appsPanelOpenByWorktree[selectedWorktree.id] ??
-      localStorage.getItem(
-        `${APPS_PANEL_OPEN_STORAGE_PREFIX}${selectedWorktree.id}`
-      ) === 'true')
-    : false
-
-  const appsPanelFullView =
-    appsPanelOpen &&
-    selectedWorktree !== null &&
-    fullViewWorktreeId === selectedWorktree.id
-
-  const [activeAppByWorktree, setActiveAppByWorktree] = useState<
-    Record<string, string | null>
-  >({})
-
   const [preserveTerminalFocusAppId, setPreserveTerminalFocusAppId] = useState<
     string | null
   >(null)
-
-  const selectedWorktreeTools = useMemo(
-    () =>
-      selectedWorktree?.workspaceItems.filter(
-        (app): app is BrowserApp | WebApp => app.kind !== 'terminal'
-      ) ?? [],
-    [selectedWorktree]
-  )
 
   const reorderTerminals = (worktree: WorktreeRecord, itemIds: string[]) => {
     queryClient.setQueryData<ProjectRecord[]>(
@@ -359,30 +297,26 @@ function WorkspaceApp() {
     )
   }
 
-  const reorderTools = (itemIds: string[]) => {
-    if (!selectedWorktree) {
-      return
-    }
-
+  const reorderTools = (worktree: WorktreeRecord, itemIds: string[]) => {
     queryClient.setQueryData<ProjectRecord[]>(
       projectsQueryOptions.queryKey,
       (current) =>
         current?.map((project) => ({
           ...project,
-          worktrees: project.worktrees.map((worktree) => {
-            if (worktree.id !== selectedWorktree.id) {
-              return worktree
+          worktrees: project.worktrees.map((candidate) => {
+            if (candidate.id !== worktree.id) {
+              return candidate
             }
 
             const appsById = new Map(
-              worktree.workspaceItems.map((app) => [app.id, app])
+              candidate.workspaceItems.map((app) => [app.id, app])
             )
 
             const orderedTools = itemIds.map((appId) => appsById.get(appId)!)
 
             return {
-              ...worktree,
-              workspaceItems: worktree.workspaceItems.map((app) =>
+              ...candidate,
+              workspaceItems: candidate.workspaceItems.map((app) =>
                 app.kind === 'terminal' ? app : orderedTools.shift()!
               )
             }
@@ -391,7 +325,7 @@ function WorkspaceApp() {
     )
     void parseResponse(
       rpc.api.worktrees[':worktreeId'].apps.order.$put({
-        param: { worktreeId: selectedWorktree.id },
+        param: { worktreeId: worktree.id },
         json: { itemIds }
       })
     ).then(
@@ -401,7 +335,7 @@ function WorkspaceApp() {
         }),
       (error) => {
         notifyError(error, {
-          operation: `reorder tools in tree “${selectedWorktree.name}”`
+          operation: `reorder tools in tree “${worktree.name}”`
         })
 
         return queryClient.invalidateQueries({
@@ -411,16 +345,7 @@ function WorkspaceApp() {
     )
   }
 
-  const rememberedActiveApp = selectedWorktreeTools.find(
-    (app) => app.id === activeAppByWorktree[selectedWorktree?.id ?? '']
-  )
-
-  const activeApp =
-    selectedApp ??
-    rememberedActiveApp ??
-    (appsPanelOpen ? selectedWorktreeTools.at(-1) : null) ??
-    null
-
+  const activeApp = selectedApp
   const activeAppId = activeApp?.id ?? null
 
   const retainApp = (appId: string) => {
@@ -448,17 +373,7 @@ function WorkspaceApp() {
     setRememberedSelectedAppId(canonicalSelectedApp?.id ?? null)
 
     if (canonicalSelectedApp) {
-      const { id: appId, worktreeId } = canonicalSelectedApp
-
-      retainApp(appId)
-      setActiveAppByWorktree((current) =>
-        current[worktreeId] === appId
-          ? current
-          : { ...current, [worktreeId]: appId }
-      )
-      setAppsPanelOpenByWorktree((current) =>
-        current[worktreeId] ? current : { ...current, [worktreeId]: true }
-      )
+      retainApp(canonicalSelectedApp.id)
     }
   }
 
@@ -467,11 +382,6 @@ function WorkspaceApp() {
     preserveTerminalFocus: boolean
   ) => {
     retainApp(app.id)
-    setActiveAppByWorktree((current) => ({
-      ...current,
-      [app.worktreeId]: app.id
-    }))
-    setAppsPanelOpen(app.worktreeId, true)
     setPreserveTerminalFocusAppId(preserveTerminalFocus ? app.id : null)
   }
 
@@ -571,8 +481,7 @@ function WorkspaceApp() {
         ) ?? null)
       : null
 
-  const webAppDefinitionsWorktree =
-    appDialogWorktree ?? (appsPanelOpen ? selectedWorktree : null)
+  const webAppDefinitionsWorktree = appDialogWorktree
 
   const launcherDefinitionsContext =
     dialog?.type === 'worktree'
@@ -890,11 +799,6 @@ function WorkspaceApp() {
       const nextTool =
         remainingTools[closedIndex] ?? remainingTools[closedIndex - 1] ?? null
 
-      setActiveAppByWorktree((current) =>
-        current[app.worktreeId] === app.id
-          ? { ...current, [app.worktreeId]: nextTool?.id ?? null }
-          : current
-      )
       queryClient.setQueryData<ProjectRecord[]>(
         projectsQueryOptions.queryKey,
         (current) =>
@@ -932,10 +836,6 @@ function WorkspaceApp() {
             appId: app.id
           })
         }
-      }
-
-      if (!nextTool) {
-        restoreEmptyToolFocus()
       }
 
       browserTrace('app.remove.settled', correlationId, {
@@ -1180,8 +1080,8 @@ function WorkspaceApp() {
   const presenceFocusedAppId =
     dialog !== null
       ? null
-      : appsPanelOpen && focusedSurface === 'tool'
-        ? activeAppId
+      : selectedApp
+        ? selectedApp.id
         : (selectedWorktree?.workspaceItems.find(
             (app) =>
               app.kind === 'terminal' && app.terminalId === selectedTerminalId
@@ -1213,18 +1113,6 @@ function WorkspaceApp() {
     },
     [setDialog]
   )
-
-  const canonicalSelectedAppWorktreeId =
-    canonicalSelectedApp?.worktreeId ?? null
-
-  useEffect(() => {
-    if (canonicalSelectedAppWorktreeId) {
-      localStorage.setItem(
-        `${APPS_PANEL_OPEN_STORAGE_PREFIX}${canonicalSelectedAppWorktreeId}`,
-        'true'
-      )
-    }
-  }, [canonicalSelectedAppWorktreeId])
 
   useEffect(() => {
     if (!workspaceResolution || workspaceResolution.canonical) {
@@ -1282,9 +1170,7 @@ function WorkspaceApp() {
   }, [syncDegraded])
 
   const terminalReportsOutage =
-    Boolean(selectedTerminal) &&
-    !(isMobile && drawerOpen) &&
-    !(appsPanelOpen && (isMobile || appsPanelFullView))
+    Boolean(selectedTerminal) && !selectedApp && !(isMobile && drawerOpen)
 
   const updatesPaused = showSyncDegraded && !terminalReportsOutage
 
@@ -1315,8 +1201,6 @@ function WorkspaceApp() {
   const [, requestAutoStart] = useReducer((revision: number) => revision + 1, 0)
 
   const selectWorktree = (worktree: WorktreeRecord) => {
-    setFullViewWorktreeId(null)
-    focusSurface('terminal')
     const target = targetForWorktree(projects, worktree, selectedTerminalId)
 
     if (target) {
@@ -1343,8 +1227,6 @@ function WorkspaceApp() {
     )
 
   const selectProject = (project: ProjectRecord) => {
-    setFullViewWorktreeId(null)
-    focusSurface('terminal')
     const target = rememberedTargetForProject(project)
     dismissedIntoTerminalRef.current = !isMobile && target.kind === 'terminal'
     void navigateToWorkspace(target, false, !isMobile)
@@ -1367,7 +1249,6 @@ function WorkspaceApp() {
     })
 
   const projectOpenedFromSwitcher = (project: ProjectRecord) => {
-    focusSurface('terminal')
     const target = rememberedTargetForProject(project)
     dismissedIntoTerminalRef.current = !isMobile && target.kind === 'terminal'
 
@@ -1431,7 +1312,7 @@ function WorkspaceApp() {
   })
 
   const createSplitTerminal = (direction: TerminalSplitDirection) => {
-    if (!selectedProject || !selectedWorktree || !selectedTerminal) {
+    if (!selectedProject || !selectedWorktree || !selectedItemId) {
       return
     }
 
@@ -1439,13 +1320,11 @@ function WorkspaceApp() {
       selectedProject,
       selectedWorktree,
       { name: 'Terminal' },
-      { targetTerminalId: selectedTerminal.id, direction }
+      { targetTerminalId: selectedItemId, direction }
     )
   }
 
   const selectTerminal = (terminal: TerminalRecord) => {
-    setFullViewWorktreeId(null)
-    focusSurface('terminal')
     setDesktopNotificationsOpen(false)
     setMobileNotificationsOpen(false)
     navigateToTerminal(terminal)
@@ -1488,7 +1367,6 @@ function WorkspaceApp() {
     const target = targetForTerminal(nextProjects, moved.terminal)
 
     if (target) {
-      focusSurface('terminal')
       await navigateToWorkspace(target)
     }
 
@@ -1496,8 +1374,9 @@ function WorkspaceApp() {
   }
 
   const selectApp = (app: BrowserApp | WebApp) => {
-    focusSurface('tool')
     revealTool(app, false)
+    setDesktopNotificationsOpen(false)
+    setMobileNotificationsOpen(false)
 
     const target = targetForApp(projects, app)
 
@@ -1517,7 +1396,21 @@ function WorkspaceApp() {
       return false
     }
 
-    const terminal = selectedWorktree.terminals[index]
+    const layout = normalizeTerminalWorkspaceLayout(
+      terminalWorkspaceLayouts.read(selectedWorktree.id),
+      worktreeWorkspaceLeaves(selectedWorktree)
+    )
+
+    const orderedIds = layout.groups.flatMap(terminalIdsInLayoutNode)
+    const itemId = orderedIds[index]
+
+    if (!itemId) {
+      return false
+    }
+
+    const terminal = selectedWorktree.terminals.find(
+      (candidate) => candidate.id === itemId
+    )
 
     if (terminal) {
       selectTerminal(terminal)
@@ -1525,31 +1418,18 @@ function WorkspaceApp() {
       return true
     }
 
-    return false
-  }
+    const app = selectedWorktree.workspaceItems.find(
+      (candidate): candidate is BrowserApp | WebApp =>
+        candidate.kind !== 'terminal' && candidate.id === itemId
+    )
 
-  const selectFocusedSurfaceByIndex = (index: number) => {
-    if (
-      workspaceActionsBlocked ||
-      projectSwitcher.openRef.current ||
-      !selectedWorktree
-    ) {
-      return false
-    }
-
-    if (appsPanelOpen && focusedSurfaceRef.current === 'tool') {
-      const app = selectedWorktreeTools[index]
-
-      if (!app) {
-        return false
-      }
-
+    if (app) {
       selectApp(app)
 
       return true
     }
 
-    return selectWorkspaceByIndex(index)
+    return false
   }
 
   useEffect(() => {
@@ -1564,7 +1444,7 @@ function WorkspaceApp() {
         return
       }
 
-      if (!selectFocusedSurfaceByIndex(index)) {
+      if (!selectWorkspaceByIndex(index)) {
         return
       }
 
@@ -1575,7 +1455,7 @@ function WorkspaceApp() {
     document.addEventListener('keydown', keydown, true)
 
     return () => document.removeEventListener('keydown', keydown, true)
-  }, [selectFocusedSurfaceByIndex])
+  }, [selectWorkspaceByIndex])
 
   const appLaunchDisabled =
     !appDialogProject ||
@@ -1616,48 +1496,8 @@ function WorkspaceApp() {
     )
   })
 
-  const toggleAppsPanel = () => {
-    if (!selectedWorktree) {
-      return
-    }
-
-    if (appsPanelOpen) {
-      setAppsPanelOpen(selectedWorktree.id, false)
-      focusSurface('terminal')
-
-      return
-    }
-
-    const app = activeApp ?? selectedWorktreeTools.at(-1) ?? null
-
-    if (app) {
-      retainApp(app.id)
-      setActiveAppByWorktree((current) => ({
-        ...current,
-        [app.worktreeId]: app.id
-      }))
-    }
-
-    setAppsPanelOpen(selectedWorktree.id, true)
-  }
-
   const focusToolSurface = () => {
-    focusSurface('tool')
     setPreserveTerminalFocusAppId(null)
-  }
-
-  const toggleAppsPanelFullView = () => {
-    if (!selectedWorktree) {
-      return
-    }
-
-    if (!appsPanelOpen) {
-      toggleAppsPanel()
-    }
-
-    dismissToolPicker()
-    focusToolSurface()
-    setFullViewWorktreeId(appsPanelFullView ? null : selectedWorktree.id)
   }
 
   useEffect(() => {
@@ -1693,38 +1533,11 @@ function WorkspaceApp() {
         return
       }
 
-      if (event.isComposing || !modifierPressed) {
-        return
-      }
-
-      if (event.shiftKey) {
-        if (
-          event.code === 'KeyB' &&
-          (usesMacKeyboard ? !event.altKey : event.altKey)
-        ) {
-          event.preventDefault()
-          event.stopPropagation()
-
-          if (!event.repeat && !actionsBlocked && selectedWorktree) {
-            toggleAppsPanelFullView()
-          }
-        }
-
+      if (event.isComposing || !modifierPressed || event.shiftKey) {
         return
       }
 
       if (!event.altKey) {
-        if (usesMacKeyboard && event.key.toLowerCase() === 'b') {
-          event.preventDefault()
-          event.stopPropagation()
-
-          if (!event.repeat && !actionsBlocked && selectedWorktree) {
-            toggleAppsPanel()
-          }
-
-          return
-        }
-
         if (event.key.toLowerCase() === 'p') {
           event.preventDefault()
           event.stopPropagation()
@@ -1748,8 +1561,7 @@ function WorkspaceApp() {
         if (
           event.key.toLowerCase() !== 't' ||
           actionsBlocked ||
-          !appsPanelOpen ||
-          focusedSurfaceRef.current !== 'tool' ||
+          selectedApp?.kind !== 'browser' ||
           !selectedWorktree
         ) {
           return
@@ -1763,7 +1575,6 @@ function WorkspaceApp() {
           !toolLaunchDisabled &&
           !createBrowserApp.isPending
         ) {
-          dismissToolPicker()
           mutateCreateBrowserApp({ worktree: selectedWorktree })
         }
 
@@ -1782,23 +1593,11 @@ function WorkspaceApp() {
                 : null
 
       if (direction) {
-        if (
-          event.repeat ||
-          actionsBlocked ||
-          focusedSurfaceRef.current === 'tool' ||
-          !selectedTerminal
-        ) {
+        if (event.repeat || actionsBlocked || !selectedItemId) {
           return
         }
 
         createSplitTerminal(direction)
-      } else if (
-        !usesMacKeyboard &&
-        event.key.toLocaleLowerCase() === 'b' &&
-        !actionsBlocked &&
-        selectedWorktree
-      ) {
-        toggleAppsPanel()
       } else {
         return
       }
@@ -1815,13 +1614,11 @@ function WorkspaceApp() {
     mutateCreateBrowserApp,
     createSplitTerminal,
     desktopBridge,
-    dismissToolPicker,
+    selectedApp,
+    selectedItemId,
     selectedProject,
     selectedWorktree,
-    toggleAppsPanel,
-    toggleAppsPanelFullView,
     toolLaunchDisabled,
-    appsPanelOpen,
     workspaceActionsBlocked,
     projectSwitcher
   ])
@@ -1848,7 +1645,7 @@ function WorkspaceApp() {
       }
 
       if (command === 'reload') {
-        if (!(appsPanelOpen && activeApp?.kind === 'browser')) {
+        if (selectedApp?.kind !== 'browser') {
           window.location.reload()
         }
 
@@ -1896,9 +1693,6 @@ function WorkspaceApp() {
         return
       }
 
-      const toolSurfaceHasFocus =
-        appsPanelOpen && focusedSurfaceRef.current === 'tool'
-
       const selectedTabIndex = command.startsWith('select-tab-')
         ? Number(command.at(-1)) - 1
         : null
@@ -1909,15 +1703,10 @@ function WorkspaceApp() {
         : null
 
       if (selectedTabIndex !== null) {
-        selectFocusedSurfaceByIndex(selectedTabIndex)
-      } else if (command === 'toggle-apps-panel') {
-        toggleAppsPanel()
-      } else if (command === 'toggle-full-view') {
-        toggleAppsPanelFullView()
+        selectWorkspaceByIndex(selectedTabIndex)
       } else if (command === 'new-terminal') {
-        if (toolSurfaceHasFocus) {
+        if (selectedApp?.kind === 'browser') {
           if (!toolLaunchDisabled && !createBrowserApp.isPending) {
-            dismissToolPicker()
             mutateCreateBrowserApp({ worktree: selectedWorktree })
           }
         } else {
@@ -1932,7 +1721,7 @@ function WorkspaceApp() {
             { name: 'Terminal', correlationId }
           )
         }
-      } else if (splitDirection && !toolSurfaceHasFocus) {
+      } else if (splitDirection) {
         createSplitTerminal(splitDirection)
       } else if (command === 'new-app') {
         openDialog({
@@ -1941,8 +1730,8 @@ function WorkspaceApp() {
           worktreeId: selectedWorktree.id
         })
       } else if (command === 'close-app') {
-        if (toolSurfaceHasFocus && activeApp) {
-          requestCloseApp(activeApp)
+        if (selectedApp) {
+          requestCloseApp(selectedApp)
         } else if (selectedTerminal) {
           terminalWorkflows.requestCloseTerminal(selectedTerminal)
         }
@@ -1950,19 +1739,15 @@ function WorkspaceApp() {
     })
   }, [
     activeProject,
-    activeApp,
+    selectedApp,
     selectedProject,
     selectedTerminal,
     selectedWorktree,
     createBrowserApp.isPending,
     mutateCreateBrowserApp,
-    dismissToolPicker,
-    selectFocusedSurfaceByIndex,
+    selectWorkspaceByIndex,
     selectWorktree,
-    toggleAppsPanel,
-    toggleAppsPanelFullView,
     toolLaunchDisabled,
-    appsPanelOpen,
     workspaceActionsBlocked,
     projectSwitcher
   ])
@@ -1981,7 +1766,13 @@ function WorkspaceApp() {
       />
       <ProjectSwitcherShortcut blocked={dialog !== null} />
       <WorkspaceMobileHeader
-        terminal={selectedTerminal}
+        terminal={selectedApp ? null : selectedTerminal}
+        app={selectedApp}
+        appTitle={
+          selectedApp?.kind === 'web'
+            ? (webAppRuntimeTitles[selectedApp.id] ?? selectedApp.title)
+            : (selectedApp?.title ?? null)
+        }
         notificationCenter={
           <NotificationCenter
             projects={projects}
@@ -2029,17 +1820,23 @@ function WorkspaceApp() {
           projectsLoaded={projectsQuery.data !== undefined}
           activeProject={activeProject}
           selectedWorktree={selectedWorktree}
-          selectedTerminalId={selectedTerminalId}
+          selectedItemId={selectedItemId}
+          webAppRuntimeTitles={webAppRuntimeTitles}
+          browserAppLoading={browserAppLoading}
+          browserAppFavicons={browserAppFavicons}
           shortcutsBlocked={workspaceActionsBlocked}
           pendingWorktrees={pendingWorktrees}
           pendingRemovals={pendingRemovals}
           onRetryProjects={() => void refetchProjects()}
           onSelectTerminal={selectTerminal}
+          onSelectApp={selectApp}
           onCloseTerminal={terminalWorkflows.requestCloseTerminal}
+          onCloseApp={requestCloseApp}
           onMakeProjectFromTerminal={(terminal) =>
             void makeProjectFromTerminal(terminal)
           }
           onReorderTerminals={reorderTerminals}
+          onReorderTools={reorderTools}
           onSelectWorktree={selectWorktree}
           onPrepareRemoval={prepareRemoval}
           onOpenAppDialog={(project, worktree, trigger) =>
@@ -2075,135 +1872,68 @@ function WorkspaceApp() {
           <WorkspaceViewers worktree={selectedWorktree} presence={presence} />
         }
       >
-        <div className="relative grid min-h-0 min-w-0 grid-rows-[minmax(0,1fr)]">
-          <AppsPanelToggle
-            open={appsPanelOpen}
-            fullView={appsPanelFullView}
-            disabled={!selectedProject || !selectedWorktree}
-            onToggle={toggleAppsPanel}
-            onToggleFullView={toggleAppsPanelFullView}
-          />
-          <div
-            className={cn(
-              'relative grid min-h-0 min-w-0 grid-cols-1',
-              appsPanelOpen && 'min-[701px]:grid-cols-[minmax(0,1fr)_auto]'
-            )}
-          >
-            <div
-              className="relative grid min-h-0 min-w-0 grid-rows-[minmax(0,1fr)]"
-              role="group"
-              aria-label="Terminal tab group"
-              aria-hidden={
-                appsPanelOpen && (isMobile || appsPanelFullView)
-                  ? true
-                  : undefined
-              }
-              inert={
-                appsPanelOpen && (isMobile || appsPanelFullView)
-                  ? true
-                  : undefined
-              }
-              onPointerDownCapture={() => {
-                dismissToolPicker()
-                focusSurface('terminal')
-              }}
-              onFocusCapture={() => {
-                dismissToolPicker()
-                focusSurface('terminal')
-              }}
-            >
-              <TerminalWorkspace
-                selectedWorktree={selectedWorktree}
-                selectedTerminal={selectedTerminal}
-                loading={projectsQuery.isPending}
-                dialogOpen={dialog !== null}
-                onSelectTerminal={selectTerminal}
-              />
-            </div>
-            {selectedWorktree ? (
-              <WorktreeAppsPanel
-                worktreeId={selectedWorktree.id}
-                worktreeName={selectedWorktree.name}
-                visible={appsPanelOpen}
-                fullView={appsPanelFullView}
-                tools={selectedWorktreeTools}
-                activeAppId={activeAppId}
-                webAppRuntimeTitles={webAppRuntimeTitles}
-                browserAppLoading={browserAppLoading}
-                browserAppFavicons={browserAppFavicons}
-                definitions={webAppDefinitions}
-                definitionsLoading={
-                  appsPanelOpen && webAppDefinitionsQuery.isPending
-                }
-                definitionsError={webAppDefinitionsQuery.isError}
-                launchDisabled={
-                  toolLaunchDisabled ||
-                  createWebApp.isPending ||
-                  createBrowserApp.isPending
-                }
-                onSelectApp={selectApp}
-                onCloseApp={requestCloseApp}
-                onReorderApps={reorderTools}
-                onCreateBrowserApp={() =>
-                  mutateCreateBrowserApp({ worktree: selectedWorktree })
-                }
-                onOpenWebApp={(definition) =>
-                  mutateCreateWebApp({
-                    worktree: selectedWorktree,
-                    definition,
-                    input: null
-                  })
-                }
-                onFocusSurface={focusToolSurface}
-              >
-                {retainedApps.map((app) => {
-                  const active = app.id === activeAppId && appsPanelOpen
+        <TerminalWorkspace
+          selectedWorktree={selectedWorktree}
+          selectedTerminal={selectedTerminal}
+          selectedApp={selectedApp}
+          retainedApps={retainedApps}
+          renderApp={(app, { active, focused }) => {
+            const autoFocusBlocked =
+              workspaceActionsBlocked ||
+              !focused ||
+              preserveTerminalFocusAppId === app.id
 
-                  const autoFocusBlocked =
-                    workspaceActionsBlocked ||
-                    preserveTerminalFocusAppId === app.id
+            return (
+              <Suspense fallback={active ? <LoadingFallback /> : null}>
+                {app.kind === 'browser' ? (
+                  <BrowserAppWorkspace
+                    key={app.id}
+                    app={app}
+                    active={active}
+                    autoFocusBlocked={autoFocusBlocked}
+                    inputBlocked={workspaceActionsBlocked}
+                    permissionPrompt={browserPermissionPrompt}
+                    onLoadingChange={updateBrowserAppLoading}
+                    onFaviconChange={updateBrowserAppFavicon}
+                    onFocusSurface={() => {
+                      focusToolSurface()
 
-                  return (
-                    <Suspense
-                      key={app.id}
-                      fallback={active ? <LoadingFallback /> : null}
-                    >
-                      {app.kind === 'browser' ? (
-                        <BrowserAppWorkspace
-                          key={app.id}
-                          app={app}
-                          active={active}
-                          autoFocusBlocked={autoFocusBlocked}
-                          inputBlocked={workspaceActionsBlocked}
-                          permissionPrompt={browserPermissionPrompt}
-                          onLoadingChange={updateBrowserAppLoading}
-                          onFaviconChange={updateBrowserAppFavicon}
-                          onFocusSurface={focusToolSurface}
-                        />
-                      ) : (
-                        <WebAppWorkspace
-                          key={app.id}
-                          app={app}
-                          active={active}
-                          title={webAppRuntimeTitles[app.id] ?? app.title}
-                          reloadRevision={webAppReloadRevisions[app.id] ?? 0}
-                          autoFocusBlocked={autoFocusBlocked}
-                          onTitleChange={setWebAppRuntimeTitle}
-                          onDirtyChange={setWebAppDirty}
-                          onSelectWorkspace={selectWorkspaceByIndex}
-                          onFocusSurface={focusToolSurface}
-                        />
-                      )}
-                    </Suspense>
-                  )
-                })}
-              </WorktreeAppsPanel>
-            ) : null}
-          </div>
-        </div>
+                      if (!focused) {
+                        selectApp(app)
+                      }
+                    }}
+                  />
+                ) : (
+                  <WebAppWorkspace
+                    key={app.id}
+                    app={app}
+                    active={active}
+                    title={webAppRuntimeTitles[app.id] ?? app.title}
+                    reloadRevision={webAppReloadRevisions[app.id] ?? 0}
+                    autoFocusBlocked={autoFocusBlocked}
+                    onTitleChange={setWebAppRuntimeTitle}
+                    onDirtyChange={setWebAppDirty}
+                    onSelectWorkspace={selectWorkspaceByIndex}
+                    onFocusSurface={() => {
+                      focusToolSurface()
+
+                      if (!focused) {
+                        selectApp(app)
+                      }
+                    }}
+                  />
+                )}
+              </Suspense>
+            )
+          }}
+          loading={projectsQuery.isPending}
+          dialogOpen={dialog !== null}
+          onSelectTerminal={selectTerminal}
+          onSelectApp={selectApp}
+        />
       </WorkspaceMain>
       {browserPermissionPrompt &&
-      (browserPermissionPrompt.appId !== activeAppId || !appsPanelOpen) ? (
+      browserPermissionPrompt.appId !== activeAppId ? (
         <div
           className="fixed right-4 bottom-4 z-70 flex max-w-[min(30rem,calc(100vw-2rem))] items-center gap-3 rounded-lg bg-zinc-800 p-3 text-sm text-zinc-100 shadow-2xl ring-1 ring-white/10"
           role="status"

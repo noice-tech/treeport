@@ -48,7 +48,7 @@ type DragState = {
   touchListeners: AbortController | null
 }
 
-export function useReorderableItems<Item extends { id: string }>({
+function useReorderableItems<Item extends { id: string }>({
   items,
   orientation,
   onReorder,

@@ -9,8 +9,11 @@ import {
   type PointerEvent,
   type ReactNode
 } from 'react'
+import type { BrowserApp } from '#protocol/browser'
 import type { TerminalRecord } from '#protocol/terminal'
+import type { WebApp } from '@treeport/app-sdk'
 import type { WorktreeRecord } from '#protocol/worktree'
+import { useSidebar } from '../../components/ui/sidebar'
 import { cn } from '../../lib/utils'
 import { TerminalView } from '../../terminal-view'
 import {
@@ -18,22 +21,25 @@ import {
   type TerminalLayoutDragSnapshot
 } from './terminal-layout-drag'
 import {
+  layoutPaneRects,
   normalizeTerminalWorkspaceLayout,
   splitTerminalInLayout,
   terminalIdsInLayoutNode,
   terminalWorkspaceLayouts,
   updateTerminalSplitRatio,
+  worktreeWorkspaceLeaves,
   type TerminalSplitDirection,
   type TerminalWorkspaceLayout,
-  type TerminalWorkspaceLayoutNode
+  type TerminalWorkspaceLayoutNode,
+  type WorkspaceLayoutLeaf
 } from './terminal-workspace-layout'
 
 const DEFAULT_RATIO = 50
 const MIN_RATIO = 20
 const MAX_RATIO = 80
 
-interface TerminalDropTarget {
-  terminalId: string
+interface WorkspaceDropTarget {
+  itemId: string
   direction: TerminalSplitDirection
   bounds: DOMRect
 }
@@ -45,11 +51,13 @@ function clampRatio(value: number): number {
 function ResizeRail({
   orientation,
   ratio,
-  onRatioChange
+  onRatioChange,
+  onResizingChange
 }: {
   orientation: 'horizontal' | 'vertical'
   ratio: number
   onRatioChange: (ratio: number) => void
+  onResizingChange: (resizing: boolean) => void
 }) {
   const boundsRef = useRef<DOMRect | null>(null)
 
@@ -78,6 +86,7 @@ function ResizeRail({
     boundsRef.current =
       event.currentTarget.parentElement?.getBoundingClientRect() ?? null
     event.currentTarget.setPointerCapture(event.pointerId)
+    onResizingChange(true)
     updateFromPointer(event)
   }
 
@@ -87,6 +96,8 @@ function ResizeRail({
     if (event.currentTarget.hasPointerCapture(event.pointerId)) {
       event.currentTarget.releasePointerCapture(event.pointerId)
     }
+
+    onResizingChange(false)
   }
 
   const resizeWithKeyboard = (event: KeyboardEvent<HTMLDivElement>) => {
@@ -133,7 +144,7 @@ function ResizeRail({
           : { top: `${ratio}%` }
       }
       role="separator"
-      aria-label={`Resize terminal ${orientation === 'vertical' ? 'columns' : 'rows'}`}
+      aria-label={`Resize workspace ${orientation === 'vertical' ? 'columns' : 'rows'}`}
       aria-orientation={orientation}
       aria-valuemin={MIN_RATIO}
       aria-valuemax={MAX_RATIO}
@@ -160,30 +171,45 @@ function ResizeRail({
 
 export function TerminalSplitWorkspace({
   worktree,
-  selectedTerminal,
+  selectedItemId,
+  selectedItemKind,
   loading,
   autoFocusBlocked,
+  retainedApps,
+  renderApp,
   onSelectTerminal,
+  onSelectApp,
   onStatusChange
 }: {
   worktree: WorktreeRecord
-  selectedTerminal: TerminalRecord
+  selectedItemId: string
+  selectedItemKind: 'terminal' | 'app'
   loading: boolean
   autoFocusBlocked: boolean
+  retainedApps: Array<BrowserApp | WebApp>
+  renderApp: (
+    app: BrowserApp | WebApp,
+    options: { active: boolean; focused: boolean }
+  ) => ReactNode
   onSelectTerminal: (terminal: TerminalRecord) => void
+  onSelectApp: (app: BrowserApp | WebApp) => void
   onStatusChange: () => void
 }) {
   const workspaceRef = useRef<HTMLElement>(null)
+  const { isMobile } = useSidebar()
+  const [resizing, setResizing] = useState(false)
+
   useSyncExternalStore(
     terminalWorkspaceLayouts.subscribe,
     terminalWorkspaceLayouts.getSnapshot,
     terminalWorkspaceLayouts.getSnapshot
   )
-  const terminalIds = worktree.terminals.map((terminal) => terminal.id)
+
+  const availableLeaves = worktreeWorkspaceLeaves(worktree)
 
   const layout = normalizeTerminalWorkspaceLayout(
     terminalWorkspaceLayouts.read(worktree.id),
-    terminalIds
+    availableLeaves
   )
 
   const terminalsById = new Map(
@@ -191,16 +217,18 @@ export function TerminalSplitWorkspace({
   )
 
   const activeGroupIndex = layout.groups.findIndex((group) =>
-    terminalIdsInLayoutNode(group).includes(selectedTerminal.id)
+    terminalIdsInLayoutNode(group).includes(selectedItemId)
   )
 
-  const activeGroup =
-    activeGroupIndex >= 0
-      ? layout.groups[activeGroupIndex]!
-      : ({
-          type: 'terminal',
-          terminalId: selectedTerminal.id
-        } satisfies TerminalWorkspaceLayoutNode)
+  const fallbackLeaf: WorkspaceLayoutLeaf =
+    selectedItemKind === 'terminal'
+      ? { type: 'terminal', terminalId: selectedItemId }
+      : { type: 'app', appId: selectedItemId }
+
+  const activeGroup: TerminalWorkspaceLayoutNode =
+    activeGroupIndex >= 0 ? layout.groups[activeGroupIndex]! : fallbackLeaf
+
+  const paneRects = layoutPaneRects(activeGroup)
 
   const dragSnapshot = useSyncExternalStore(
     terminalLayoutDrag.subscribe,
@@ -210,15 +238,15 @@ export function TerminalSplitWorkspace({
 
   const dropTargetAt = (
     snapshot: TerminalLayoutDragSnapshot
-  ): TerminalDropTarget | null => {
+  ): WorkspaceDropTarget | null => {
     const workspace = workspaceRef.current
 
-    if (!workspace || snapshot.terminal.worktreeId !== worktree.id) {
+    if (!workspace || snapshot.item.worktreeId !== worktree.id) {
       return null
     }
 
     const pane = Array.from(
-      workspace.querySelectorAll<HTMLElement>('[data-terminal-pane-id]')
+      workspace.querySelectorAll<HTMLElement>('[data-workspace-pane-id]')
     ).find((candidate) => {
       const bounds = candidate.getBoundingClientRect()
 
@@ -234,9 +262,9 @@ export function TerminalSplitWorkspace({
       return null
     }
 
-    const terminalId = pane.dataset.terminalPaneId
+    const itemId = pane.dataset.workspacePaneId
 
-    if (!terminalId || terminalId === snapshot.terminal.id) {
+    if (!itemId || itemId === snapshot.item.id) {
       return null
     }
 
@@ -247,17 +275,17 @@ export function TerminalSplitWorkspace({
     const directions = ['left', 'right', 'up', 'down'] as const
 
     return {
-      terminalId,
+      itemId,
       direction: directions[distances.indexOf(Math.min(...distances))]!,
       bounds
     }
   }
 
   const activeDrag =
-    dragSnapshot?.terminal.worktreeId === worktree.id ? dragSnapshot : null
+    dragSnapshot?.item.worktreeId === worktree.id ? dragSnapshot : null
 
   const [dropOverlay, setDropOverlay] = useState<{
-    direction: TerminalDropTarget['direction']
+    direction: WorkspaceDropTarget['direction']
     style: CSSProperties
   } | null>(null)
 
@@ -295,7 +323,7 @@ export function TerminalSplitWorkspace({
 
   const updateLayout = (
     update: (current: TerminalWorkspaceLayout) => TerminalWorkspaceLayout
-  ) => terminalWorkspaceLayouts.update(worktree.id, terminalIds, update)
+  ) => terminalWorkspaceLayouts.update(worktree.id, availableLeaves, update)
 
   useEffect(
     () =>
@@ -306,19 +334,24 @@ export function TerminalSplitWorkspace({
           return false
         }
 
+        const leaf: WorkspaceLayoutLeaf =
+          snapshot.item.kind === 'terminal'
+            ? { type: 'terminal', terminalId: snapshot.item.id }
+            : { type: 'app', appId: snapshot.item.id }
+
         updateLayout((current) =>
-          splitTerminalInLayout(
-            current,
-            target.terminalId,
-            snapshot.terminal.id,
-            target.direction
-          )
+          splitTerminalInLayout(current, target.itemId, leaf, target.direction)
         )
-        onSelectTerminal(snapshot.terminal)
+
+        if (snapshot.item.kind === 'terminal') {
+          onSelectTerminal(snapshot.item.terminal)
+        } else {
+          onSelectApp(snapshot.item.app)
+        }
 
         return true
       }),
-    [dropTargetAt, onSelectTerminal, updateLayout]
+    [dropTargetAt, onSelectApp, onSelectTerminal, updateLayout]
   )
 
   const updateRatio = (path: readonly number[], ratio: number) => {
@@ -342,11 +375,12 @@ export function TerminalSplitWorkspace({
         return null
       }
 
-      const active = terminal.id === selectedTerminal.id
+      const active = terminal.id === selectedItemId
 
       return (
         <div
           key={terminal.id}
+          data-workspace-pane-id={terminal.id}
           data-terminal-pane-id={terminal.id}
           className={cn(
             'relative grid min-h-0 min-w-0 grid-rows-[minmax(0,1fr)] overflow-hidden ring-1 ring-inset ring-white/8',
@@ -368,6 +402,23 @@ export function TerminalSplitWorkspace({
             onStatusChange={onStatusChange}
           />
         </div>
+      )
+    }
+
+    if (node.type === 'app') {
+      const focused = node.appId === selectedItemId
+
+      return (
+        <div
+          key={node.appId}
+          data-workspace-pane-id={node.appId}
+          data-app-pane-id={node.appId}
+          className={cn(
+            'relative min-h-0 min-w-0 overflow-hidden ring-1 ring-inset ring-white/8',
+            !focused && 'max-[700px]:hidden',
+            focused && 'max-[700px]:col-start-1 max-[700px]:row-start-1'
+          )}
+        />
       )
     }
 
@@ -395,16 +446,19 @@ export function TerminalSplitWorkspace({
           orientation={node.orientation}
           ratio={node.ratio}
           onRatioChange={(ratio) => updateRatio(path, ratio)}
+          onResizingChange={setResizing}
         />
       </div>
     )
   }
 
+  const pointerShieldActive = resizing || Boolean(activeDrag)
+
   return (
     <main
       ref={workspaceRef}
       className="relative grid min-h-0 min-w-0 overflow-hidden bg-zinc-950"
-      aria-label={`${worktree.name} terminal workspace`}
+      aria-label={`${worktree.name} workspace`}
     >
       {dropOverlay ? (
         <div
@@ -418,6 +472,47 @@ export function TerminalSplitWorkspace({
         </div>
       ) : null}
       {renderNode(activeGroup, [])}
+      {retainedApps.map((app) => {
+        const rect = paneRects.get(app.id) ?? null
+        const focused = app.id === selectedItemId
+        const active = isMobile ? focused : rect !== null
+
+        const style: CSSProperties | undefined = active
+          ? isMobile
+            ? { left: 0, top: 0, width: '100%', height: '100%' }
+            : {
+                left: `${rect!.left}%`,
+                top: `${rect!.top}%`,
+                width: `${rect!.width}%`,
+                height: `${rect!.height}%`
+              }
+          : undefined
+
+        return (
+          <div
+            key={app.id}
+            style={style}
+            className={
+              active
+                ? 'absolute z-10 grid min-h-0 min-w-0 grid-rows-[minmax(0,1fr)] overflow-hidden ring-1 ring-inset ring-white/8'
+                : 'hidden'
+            }
+            onPointerDownCapture={() => {
+              if (active && !focused) {
+                onSelectApp(app)
+              }
+            }}
+          >
+            {renderApp(app, { active, focused })}
+          </div>
+        )
+      })}
+      {pointerShieldActive ? (
+        <div
+          className="absolute inset-0 z-20 bg-transparent"
+          aria-hidden="true"
+        />
+      ) : null}
     </main>
   )
 }
