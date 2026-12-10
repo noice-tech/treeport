@@ -1019,21 +1019,38 @@ export function createApp({
 
         const child = spawn(process.execPath, [script], {
           cwd: root,
+          detached: process.platform !== 'win32',
           stdio: ['ignore', 'pipe', 'pipe'],
           env: {
             ...process.env,
+            TREEPORT_HOST: config.host,
             TREEPORT_PORT: String(config.port),
-            TREEPORT_PROGRESS: '1'
+            TREEPORT_PROGRESS: '1',
+            TREEPORT_UPDATE_PID: String(process.pid),
+            TREEPORT_UPDATE_INSTALLATION_METHOD: config.installationMethod
           }
         })
+
+        const resetUpdating = () => {
+          updating = false
+        }
+
+        child.once('error', resetUpdating)
+        child.once('close', resetUpdating)
 
         return HttpServerResponse.stream(
           Stream.async<Uint8Array>((emit) => {
             const encoder = new TextEncoder()
+            let finished = false
             child.stdout.on('data', (chunk: Buffer) => void emit.single(chunk))
             child.stderr.on('data', (chunk: Buffer) => void emit.single(chunk))
 
             const finish = (code: number) => {
+              if (finished) {
+                return
+              }
+
+              finished = true
               updating = false
               void emit.single(
                 encoder.encode(
@@ -1044,7 +1061,7 @@ export function createApp({
             }
 
             child.once('error', () => finish(1))
-            child.once('exit', (code) => finish(code ?? 1))
+            child.once('close', (code) => finish(code ?? 1))
           }),
           {
             contentType: 'text/plain; charset=utf-8',
