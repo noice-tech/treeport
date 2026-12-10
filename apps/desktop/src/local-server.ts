@@ -24,6 +24,7 @@ const INSTALLATION_METHOD = 'desktop-app'
 const AUTO_START_INTERVAL_MS = 60_000
 const OUTPUT_LINES = 12
 const UPDATED_VISIBLE_MS = 8_000
+const PM2_RESTART_TIMEOUT_MS = 90_000
 const execute = promisify(execFile)
 
 function spawnInClone(
@@ -40,7 +41,9 @@ function spawnInClone(
     Object.entries(process.env).filter(([key]) => !key.startsWith('TREEPORT_'))
   )
 
-  const port = new URL(options.origin).port
+  const url = new URL(options.origin)
+  const host = url.hostname.replace(/^\[|\]$/g, '')
+  const port = url.port || (url.protocol === 'https:' ? '443' : '80')
 
   // EXTERNAL: Apps opened from Finder get launchd's minimal PATH. An interactive login
   // shell loads the user's node and pnpm setup (Homebrew, nvm, fnm, and similar).
@@ -52,7 +55,7 @@ function spawnInClone(
       cwd: root,
       detached: options.detached,
       stdio: options.stdio,
-      env: { ...env, TREEPORT_PORT: port, ...options.env }
+      env: { ...env, TREEPORT_HOST: host, TREEPORT_PORT: port, ...options.env }
     }
   )
 }
@@ -270,6 +273,7 @@ export class LocalServer {
 
   async runUpdate(): Promise<UpdateResult> {
     const ownedPid = this.ownedPid
+    const before = await Effect.runPromise(checkHealth(this.state.origin))
 
     const result: UpdateResult = {
       outcome: 'updated',
@@ -313,16 +317,14 @@ export class LocalServer {
     let pending = ''
     let errors = ''
 
-    child.stdout?.on('data', (chunk: Buffer) => {
-      const lines = (pending + chunk.toString()).split('\n')
-      pending = lines.pop() ?? ''
+    const handleLine = (line: string) => {
+      if (!line.startsWith('::treeport ')) {
+        log.write(`${line}\n`)
 
-      for (const line of lines) {
-        if (!line.startsWith('::treeport ')) {
-          log.write(`${line}\n`)
-          continue
-        }
+        return
+      }
 
+      try {
         setUpdate(
           applyUpdateEvent(
             update,
@@ -330,7 +332,15 @@ export class LocalServer {
             JSON.parse(line.slice('::treeport '.length))
           )
         )
+      } catch {
+        // EXTERNAL: A stream cut mid-restart can leave a truncated progress line.
       }
+    }
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      const lines = (pending + chunk.toString()).split('\n')
+      pending = lines.pop() ?? ''
+      lines.forEach(handleLine)
     })
     child.stderr?.on('data', (chunk: Buffer) => {
       errors += chunk.toString()
@@ -338,14 +348,27 @@ export class LocalServer {
     })
 
     const code = await new Promise<number>((resolve) => {
+      let settled = false
+
+      const finish = (exitCode: number) => {
+        if (!settled) {
+          settled = true
+          resolve(exitCode)
+        }
+      }
+
       child.once('error', (error) => {
         errors += error.message
-        resolve(1)
+        finish(1)
       })
-      child.once('exit', (exitCode) => resolve(exitCode ?? 1))
+      child.once('close', (exitCode) => finish(exitCode ?? 1))
     })
 
-    log.end(pending)
+    if (pending) {
+      handleLine(pending)
+    }
+
+    log.end()
 
     if (code !== 0 && result.outcome !== 'diverged') {
       const failed = update.steps.find((step) => step.status === 'failed')
@@ -404,6 +427,56 @@ export class LocalServer {
           error: 'Treeport updated but didn’t start again.',
           output: this.state.output.slice(-4)
         })
+      }
+    } else if (code === 0 && result.outcome === 'updated' && before !== null) {
+      if (before.installationMethod === 'pm2') {
+        setStep('Restarting', { status: 'running' })
+        const startedAt = Date.now()
+        let restarted = false
+
+        while (Date.now() - startedAt < PM2_RESTART_TIMEOUT_MS) {
+          await new Promise((resolve) => setTimeout(resolve, 1_000))
+          const health = await Effect.runPromise(checkHealth(this.state.origin))
+
+          if (
+            health &&
+            health.pid !== null &&
+            before.pid !== null &&
+            health.pid !== before.pid
+          ) {
+            restarted = true
+            break
+          }
+        }
+
+        setStep('Restarting', {
+          status: restarted ? 'done' : 'failed',
+          seconds: Math.round((Date.now() - startedAt) / 1000)
+        })
+
+        if (!restarted) {
+          result.outcome = 'failed'
+          setUpdate({
+            status: 'failed',
+            error: 'Treeport updated but didn’t start again.'
+          })
+        }
+      } else {
+        const health = await Effect.runPromise(checkHealth(this.state.origin))
+
+        if (
+          health &&
+          health.pid !== null &&
+          before.pid !== null &&
+          health.pid === before.pid
+        ) {
+          setStep('Restarting', { status: 'failed', seconds: 0 })
+          result.outcome = 'failed'
+          setUpdate({
+            status: 'failed',
+            error: 'Treeport updated but didn’t restart. Restart it to apply.'
+          })
+        }
       }
     }
 

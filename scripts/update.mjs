@@ -67,22 +67,123 @@ console.log(`Treeport is at ${current}`)
 
 report({ type: 'updated', commits: remote, head: current })
 
-const port = process.env.TREEPORT_PORT?.trim() || '8733'
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1', 'localhost'])
 
-const health = await fetch(`http://127.0.0.1:${port}/api/health`)
-  .then((response) => (response.ok ? response.json() : null))
-  .catch(() => null)
+function formatUrlHost(host) {
+  return host.includes(':') && !host.startsWith('[') ? `[${host}]` : host
+}
+
+function isLoopbackUrl(value) {
+  try {
+    const parsed = new URL(value)
+    const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '')
+
+    return (
+      (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+      LOOPBACK_HOSTS.has(hostname)
+    )
+  } catch {
+    return false
+  }
+}
+
+function healthCandidates() {
+  const candidates = []
+
+  const add = (url) => {
+    const normalized = url.replace(/\/$/, '')
+
+    if (!candidates.includes(normalized)) {
+      candidates.push(normalized)
+    }
+  }
+
+  const explicitHost =
+    process.env.TREEPORT_HOST?.trim() || process.env.HOST?.trim()
+
+  const port =
+    process.env.TREEPORT_PORT?.trim() || process.env.PORT?.trim() || '8733'
+
+  if (explicitHost) {
+    const normalizedHost = explicitHost.replace(/^\[|\]$/g, '')
+    add(`http://${formatUrlHost(normalizedHost)}:${port}`)
+
+    if (normalizedHost.toLowerCase() === 'localhost') {
+      add(`http://127.0.0.1:${port}`)
+      add(`http://[::1]:${port}`)
+    }
+  }
+
+  const apiUrl = process.env.TREEPORT_API_URL?.trim()
+
+  if (apiUrl && isLoopbackUrl(apiUrl)) {
+    add(apiUrl)
+  }
+
+  add(`http://127.0.0.1:${port}`)
+  add(`http://[::1]:${port}`)
+
+  return candidates
+}
+
+async function fetchHealth() {
+  for (const origin of healthCandidates()) {
+    const health = await fetch(`${origin}/api/health`, {
+      signal: AbortSignal.timeout(2_000)
+    })
+      .then((response) => (response.ok ? response.json() : null))
+      .catch(() => null)
+
+    if (health) {
+      return health
+    }
+  }
+
+  const fallbackPid = Number.parseInt(
+    process.env.TREEPORT_UPDATE_PID?.trim() || '',
+    10
+  )
+
+  const fallbackMethod = process.env.TREEPORT_UPDATE_INSTALLATION_METHOD?.trim()
+
+  if (Number.isInteger(fallbackPid) && fallbackPid > 0 && fallbackMethod) {
+    return { pid: fallbackPid, installationMethod: fallbackMethod }
+  }
+
+  return null
+}
+
+const health = await fetchHealth()
 
 if (health?.installationMethod === 'pm2') {
+  const restartEnv = { ...process.env }
+  delete restartEnv.TREEPORT_PROGRESS
+  delete restartEnv.TREEPORT_UPDATE_PID
+  delete restartEnv.TREEPORT_UPDATE_INSTALLATION_METHOD
+
   process.exit(
     runSteps(root, [
-      ['Restarting', 'pnpm', ['pm2', 'restart', 'ecosystem.config.cjs']]
+      [
+        'Restarting',
+        'pnpm',
+        ['pm2', 'restart', 'ecosystem.config.cjs'],
+        { env: restartEnv }
+      ]
     ])
   )
 }
 
 if (health?.installationMethod === 'desktop-app') {
-  process.kill(health.pid, 'SIGTERM')
+  report({ type: 'step', label: 'Restarting' })
+
+  if (Number.isInteger(health.pid)) {
+    try {
+      process.kill(health.pid, 'SIGTERM')
+    } catch {
+      // EXTERNAL: The server may have exited between health check and SIGTERM.
+    }
+  }
+
   console.log(
     'Restarting through the Treeport app. Open Treeport if it is closed.'
   )

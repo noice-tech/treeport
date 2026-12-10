@@ -9,7 +9,7 @@ export function report(event) {
 }
 
 export function runSteps(cwd, steps) {
-  for (const [label, command, args] of steps) {
+  for (const [label, command, args, options] of steps) {
     const startedAt = Date.now()
     report({ type: 'step', label })
     process.stdout.write(`${label}…`)
@@ -17,7 +17,8 @@ export function runSteps(cwd, steps) {
     const step = spawnSync(command, args, {
       cwd,
       encoding: 'utf8',
-      maxBuffer: 256 * 1024 * 1024
+      maxBuffer: 256 * 1024 * 1024,
+      ...options
     })
 
     const seconds = Math.round((Date.now() - startedAt) / 1000)

@@ -6,12 +6,18 @@ import type { LocalServerUpdate } from './desktop-contract'
 import { applyUpdateEvent, type UpdateResult } from './local-server'
 
 const RESTART_TIMEOUT_MS = 90_000
+const RESTART_POLL_INTERVAL_MS = 1_000
 
 export async function runRemoteUpdate(
   origin: string,
   logPath: string,
-  changed: (update: LocalServerUpdate) => void
+  changed: (update: LocalServerUpdate) => void,
+  options?: { restartTimeoutMs?: number; pollIntervalMs?: number }
 ): Promise<UpdateResult> {
+  const restartTimeoutMs = options?.restartTimeoutMs ?? RESTART_TIMEOUT_MS
+
+  const pollIntervalMs = options?.pollIntervalMs ?? RESTART_POLL_INTERVAL_MS
+
   const result: UpdateResult = {
     outcome: 'updated',
     head: null,
@@ -76,10 +82,16 @@ export async function runRemoteUpdate(
       return
     }
 
-    const event = JSON.parse(line.slice('::treeport '.length))
+    let event: Parameters<typeof applyUpdateEvent>[2] & { code?: number }
+
+    try {
+      event = JSON.parse(line.slice('::treeport '.length))
+    } catch {
+      return
+    }
 
     if (event.type === 'exit') {
-      exitCode = event.code
+      exitCode = Number.isInteger(event.code) ? (event.code ?? null) : null
     } else {
       setUpdate(applyUpdateEvent(update, result, event))
     }
@@ -137,6 +149,20 @@ export async function runRemoteUpdate(
     )
   }
 
+  const restartingStep = update.steps.find(
+    (step) => step.label === 'Restarting'
+  )
+
+  if (restartingStep?.status === 'failed') {
+    return fail(
+      'Treeport updated but didn’t restart. Restart it on that computer.',
+      errors
+    )
+  }
+
+  const restartInitiated =
+    restartingStep?.status === 'running' || restartingStep?.status === 'done'
+
   const restarting = (
     status: 'running' | 'done' | 'failed',
     seconds: number | null
@@ -151,16 +177,22 @@ export async function runRemoteUpdate(
   const startedAt = Date.now()
   let restarted = false
 
-  while (Date.now() - startedAt < RESTART_TIMEOUT_MS) {
-    await new Promise((resolve) => setTimeout(resolve, 1000))
+  while (Date.now() - startedAt < restartTimeoutMs) {
+    await new Promise((resolve) => setTimeout(resolve, pollIntervalMs))
     const health = await Effect.runPromise(checkHealth(origin))
 
-    if (health && health.pid !== before.pid) {
+    if (
+      health &&
+      health.pid !== null &&
+      before.pid !== null &&
+      health.pid !== before.pid
+    ) {
       restarted = true
       break
     }
 
-    const finishedWithoutRestart = health !== null && exitCode !== null
+    const finishedWithoutRestart =
+      health !== null && exitCode !== null && !restartInitiated
 
     if (finishedWithoutRestart) {
       break
