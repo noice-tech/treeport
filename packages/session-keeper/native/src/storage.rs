@@ -26,6 +26,7 @@ impl std::error::Error for StorageBusy {}
 enum Operation {
     Append(RecordData, u64, oneshot::Sender<Result<Record>>),
     Snapshot(u64, oneshot::Sender<Result<Snapshot>>),
+    Sync(oneshot::Sender<Result<()>>),
     Manifest(Manifest, oneshot::Sender<Result<()>>),
     Status(Status),
     Limit(u64, oneshot::Sender<()>),
@@ -130,6 +131,10 @@ impl Storage {
                             .and_then(|journal| journal.snapshot(after));
                         let _ = reply.send(result);
                     }
+                    Operation::Sync(reply) => {
+                        let result = journal.as_mut().map_or(Ok(()), Journal::sync);
+                        let _ = reply.send(result);
+                    }
                     Operation::Manifest(manifest, reply) => {
                         let _ = reply.send(atomic_json(&directory, "manifest.json", &manifest));
                     }
@@ -197,6 +202,11 @@ impl Storage {
     pub async fn snapshot(&self, after: u64) -> Result<Snapshot> {
         let (tx, rx) = oneshot::channel();
         self.enqueue(Operation::Snapshot(after, tx)).await?;
+        rx.await?
+    }
+    pub async fn sync(&self) -> Result<()> {
+        let (tx, rx) = oneshot::channel();
+        self.enqueue(Operation::Sync(tx)).await?;
         rx.await?
     }
     pub async fn manifest(&self, manifest: Manifest) -> Result<()> {

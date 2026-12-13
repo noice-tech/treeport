@@ -398,3 +398,75 @@ async fn admitted_stalled_deletion_retains_one_transaction_across_cancellation_a
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn chatty_output_keeps_journal_appends_and_syncs_bounded() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let directory = root.path().join("session");
+    std::fs::create_dir(&directory)?;
+    let frames = 240;
+    let manifest = Manifest {
+        version: 1,
+        token: "a".repeat(32),
+        socket_path: root.path().join("control.sock").to_string_lossy().into_owned(),
+        ownership: Some("lease-v1".into()),
+        argv: vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            format!(
+                "i=0; while [ $i -lt {frames} ]; do printf '\\r\\033[2K* Thinking %s' $i; i=$((i+1)); sleep 0.016; done"
+            ),
+        ],
+        cwd: root.path().to_string_lossy().into_owned(),
+        env: BTreeMap::new(),
+        cols: 80,
+        rows: 24,
+        metadata: String::new().into(),
+        journal_limit_bytes: 64 * 1024 * 1024,
+    };
+    let journal = Journal::new(&directory, manifest.journal_limit_bytes)?;
+    let syncs = journal.syncs.clone();
+    let storage = Storage::start(directory.clone(), journal);
+    let started = Instant::now();
+    let owner = Handle::start(manifest.clone(), Pty::spawn(&manifest)?, storage.clone());
+    let mut status = owner.status.clone();
+    let status = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let current = status.borrow_and_update().clone();
+            if current.exit_code.is_some() {
+                return Ok::<_, anyhow::Error>(current);
+            }
+            status.changed().await?;
+        }
+    })
+    .await
+    .context("Chatty terminal did not exit")??;
+    let seconds = started.elapsed().as_secs_f64();
+    let syncs = syncs.load(std::sync::atomic::Ordering::Relaxed);
+    let mut snapshot = storage.snapshot(0).await?;
+    let mut output = String::new();
+    while let Some(record) = snapshot.next_record()? {
+        if let RecordData::Output { data } = record.data {
+            output.push_str(&data);
+        }
+    }
+    ensure!(
+        output.contains(&format!("Thinking {}", frames - 1)),
+        "Journal lost terminal output"
+    );
+    let appends_per_second = status.sequence as f64 / seconds;
+    let syncs_per_second = syncs as f64 / seconds;
+    eprintln!(
+        "frames={frames} seconds={seconds:.2} appends={} syncs={syncs}",
+        status.sequence
+    );
+    ensure!(
+        status.sequence as f64 <= seconds / OUTPUT_WINDOW.as_secs_f64() + 3.0,
+        "{appends_per_second:.1} journal appends/s for {frames} frames"
+    );
+    ensure!(
+        syncs >= 1 && syncs as f64 <= seconds / SYNC_INTERVAL.as_secs_f64() + 2.0,
+        "{syncs_per_second:.1} journal syncs/s for {frames} frames"
+    );
+    Ok(())
+}

@@ -12,7 +12,17 @@ use std::{
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::{
+    sync::{mpsc, oneshot, watch},
+    time::{sleep_until, Instant as Deadline},
+};
+
+// Disk writes must stay bounded however chatty a terminal is. Output after a
+// quiet period is appended at once (keystroke echo stays immediate); output
+// that follows within the window coalesces into one record per window.
+// Appends are not durable until the periodic sync, at most once per interval.
+const OUTPUT_WINDOW: Duration = Duration::from_millis(100);
+const SYNC_INTERVAL: Duration = Duration::from_secs(1);
 
 struct Control {
     command: Command,
@@ -86,6 +96,9 @@ impl Handle {
                 #[cfg(test)]
                 storing,
                 pending: None,
+                output: None,
+                next_output: Deadline::now(),
+                sync_at: None,
                 eof: false,
                 exited: false,
                 exit_code: None,
@@ -135,6 +148,9 @@ struct Owner {
     #[cfg(test)]
     storing: watch::Sender<bool>,
     pending: Option<(RecordData, u64)>,
+    output: Option<(String, u64, u64)>,
+    next_output: Deadline,
+    sync_at: Option<Deadline>,
     eof: bool,
     exited: bool,
     exit_code: Option<i32>,
@@ -247,6 +263,8 @@ impl Owner {
         let storage = self.storage.clone();
         match self.wait_storage(storage.append(data.clone(), at)).await {
             Ok(record) => {
+                self.sync_at
+                    .get_or_insert_with(|| Deadline::now() + SYNC_INTERVAL);
                 self.status.sequence = record.sequence;
                 match record.data {
                     RecordData::Exit { exit_code } => {
@@ -286,52 +304,66 @@ impl Owner {
         }
         Ok(())
     }
+    async fn flush_output(&mut self) -> Result<()> {
+        if let Some((data, _, at)) = self.output.take() {
+            self.append(RecordData::Output { data }, at).await?;
+            self.next_output = Deadline::now() + OUTPUT_WINDOW;
+        }
+        Ok(())
+    }
     async fn run(&mut self) -> Result<()> {
         loop {
+            let next_output = self.next_output;
+            let sync_at = self.sync_at;
             tokio::select! {
                 capture = self.pty.capture.recv(), if self.pending.is_none() && !self.eof => {
-                    match capture {
-                        Some(Capture::Output(mut data)) => {
-                            let target = self.manifest.journal_limit_bytes
-                                .saturating_sub(128 + 6 * 4096)
-                                .max(6 * 4096);
-                            let raw_target = if self.manifest.journal_limit_bytes < 128 + 6 * 8192 {
-                                4096
-                            } else {
-                                32 * 1024
-                            };
-                            let encoded_len = |text: &str| text.bytes().map(|byte| match byte {
-                                b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 8 | 12 => 2,
-                                0..=31 => 6,
-                                _ => 1,
-                            }).sum::<u64>();
-                            let mut bytes = encoded_len(&data);
-                            for _ in 0..31 {
-                                if bytes >= target || data.len() >= raw_target { break; }
-                                match self.pty.capture.try_recv() {
-                                    Ok(Capture::Output(next)) => {
-                                        bytes += encoded_len(&next);
-                                        data.push_str(&next);
-                                    },
-                                    Ok(Capture::Eof) => { self.eof = true; break; }
-                                    Ok(Capture::Error(error)) => {
-                                        self.eof = true;
-                                        self.status.error = Some(error);
-                                        self.status.incomplete = true;
-                                        break;
-                                    }
-                                    Err(_) => break,
-                                }
+                    let target = self.manifest.journal_limit_bytes
+                        .saturating_sub(128 + 6 * 4096)
+                        .max(6 * 4096);
+                    let raw_target = if self.manifest.journal_limit_bytes < 128 + 6 * 8192 {
+                        4096
+                    } else {
+                        32 * 1024
+                    };
+                    let mut capture = capture;
+                    let full = loop {
+                        match capture {
+                            Some(Capture::Output(next)) => {
+                                let (data, bytes, _) = self.output.get_or_insert_with(|| (String::new(), 0, now()));
+                                *bytes += next.bytes().map(|byte| match byte {
+                                    b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 8 | 12 => 2,
+                                    0..=31 => 6,
+                                    _ => 1,
+                                }).sum::<u64>();
+                                data.push_str(&next);
+                                if *bytes >= target || data.len() >= raw_target { break true; }
                             }
-                            self.append(RecordData::Output { data }, now()).await?;
+                            Some(Capture::Eof) | None => { self.eof = true; break true; }
+                            Some(Capture::Error(error)) => {
+                                self.eof = true;
+                                self.status.error = Some(error);
+                                self.status.incomplete = true;
+                                self.publish(true);
+                                break true;
+                            }
                         }
-                        Some(Capture::Eof) | None => self.eof = true,
-                        Some(Capture::Error(error)) => {
-                            self.eof = true;
-                            self.status.error = Some(error);
-                            self.status.incomplete = true;
-                            self.publish(true);
+                        match self.pty.capture.try_recv() {
+                            Ok(next) => capture = Some(next),
+                            Err(_) => break false,
                         }
+                    };
+                    if full || Deadline::now() >= self.next_output {
+                        self.flush_output().await?;
+                    }
+                }
+                _ = sleep_until(next_output), if self.output.is_some() && self.pending.is_none() => {
+                    self.flush_output().await?;
+                }
+                _ = sleep_until(sync_at.unwrap_or(next_output)), if sync_at.is_some() => {
+                    self.sync_at = None;
+                    let storage = self.storage.clone();
+                    if let Err(error) = self.wait_storage(storage.sync()).await {
+                        crate::diagnostics::report(format!("Cannot sync terminal journal: {error:#}"));
                     }
                 }
                 exit = &mut self.pty.exit, if !self.exited => {
@@ -544,6 +576,10 @@ impl Owner {
         Ok(())
     }
     async fn record_control(&mut self, data: RecordData) -> Result<()> {
+        if let Some(error) = &self.status.error {
+            bail!("{error}");
+        }
+        self.flush_output().await?;
         if let Some(error) = &self.status.error {
             bail!("{error}");
         }

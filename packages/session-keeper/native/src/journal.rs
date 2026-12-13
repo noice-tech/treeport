@@ -20,8 +20,11 @@ pub struct Journal {
     archive_bytes: u64,
     checkpoints: Vec<(PathBuf, u64)>,
     rotation: Option<Rotation>,
+    unsynced: bool,
     pub sequence: u64,
     pub limit_bytes: u64,
+    #[cfg(test)]
+    pub syncs: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 struct Rotation {
     retired: PathBuf,
@@ -56,8 +59,11 @@ impl Journal {
             archive_bytes: 0,
             checkpoints: Vec::new(),
             rotation: None,
+            unsynced: false,
             sequence: 0,
             limit_bytes,
+            #[cfg(test)]
+            syncs: Default::default(),
         })
     }
 
@@ -86,11 +92,29 @@ impl Journal {
         }
         self.active.write_all_at(&encoded, self.bytes)?;
         self.active.set_len(self.bytes + encoded.len() as u64)?;
-        self.active.sync_data()?;
+        self.unsynced = true;
         self.offsets.push((record.sequence, self.bytes));
         self.bytes += encoded.len() as u64;
         self.sequence = record.sequence;
+        if matches!(record.data, RecordData::Exit { .. }) {
+            self.sync()?;
+        }
         Ok(record)
+    }
+
+    // Appends reach the page cache only; the owner calls this at most about
+    // once a second, so chatty terminals cannot multiply device writes. An OS
+    // crash may lose that unsynced tail; readers already ignore a torn tail.
+    pub fn sync(&mut self) -> Result<()> {
+        if !self.unsynced {
+            return Ok(());
+        }
+        self.active.sync_data()?;
+        self.unsynced = false;
+        #[cfg(test)]
+        self.syncs
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
     }
 
     fn compact(&mut self) -> Result<()> {
@@ -172,6 +196,7 @@ impl Journal {
             Err(error) => return Err(error.into()),
         }
         self.active = next;
+        self.unsynced = false;
         self.bytes = 0;
         self.offsets.clear();
         self.rotation = None;
