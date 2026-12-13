@@ -16,6 +16,7 @@ import { DatabasePort } from '../../database.ts'
 import { GitPort } from '../../git.ts'
 import { ProjectStore } from '../project/project-store.ts'
 import { TerminalState } from '../terminal/terminal-state.ts'
+import { terminateDetachedWorktreeProcesses } from './worktree-process-cleanup.ts'
 
 const now = (): string => new Date().toISOString()
 
@@ -434,6 +435,7 @@ export class WorktreeReconciler {
         }
 
         yield* terminalHost.killWorktree(worktree.id).pipe(Effect.orDie)
+        yield* terminateDetachedWorktreeProcesses(worktree.id)
 
         const [acceptedRemoval] = yield* database
           .execute('worktree.reconciler.395', (db) =>
