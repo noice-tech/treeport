@@ -345,10 +345,12 @@ export class PersistentSession implements EnginePty {
     return new PersistentSession(directory, manifest, journalLimitBytes)
   }
 
-  async connect(): Promise<void> {
+  async connect(after: number): Promise<void> {
     if (this.socket) {
       throw new Error('Session is already connected')
     }
+
+    this.sequence = after
 
     const socket = net.createConnection(this.manifest.socketPath)
     this.socket = socket
@@ -395,8 +397,11 @@ export class PersistentSession implements EnginePty {
               if (frame.status) {
                 this.status = frame.status
 
-                if (this.replaying && this.sequence === 0) {
-                  this.processedSequence = frame.status.processedSequence
+                if (this.replaying) {
+                  this.processedSequence = Math.max(
+                    this.processedSequence,
+                    frame.status.processedSequence
+                  )
                 }
               }
 
@@ -455,7 +460,8 @@ export class PersistentSession implements EnginePty {
         this.processedSequence = Number.MAX_SAFE_INTEGER
 
         for await (const record of SessionJournal.readRetained(
-          this.directory
+          this.directory,
+          after
         )) {
           while (this.archivePaused && !this.closed) {
             await new Promise<void>((resolve) => {
@@ -483,8 +489,17 @@ export class PersistentSession implements EnginePty {
     await this.request({
       method: 'attach',
       token: this.manifest.token,
-      journalLimitBytes: this.journalLimitBytes
+      journalLimitBytes: this.journalLimitBytes,
+      after
     })
+  }
+
+  get supportsRebase(): boolean {
+    return !this.archived && this.status?.version === 2
+  }
+
+  async rebase(sequence: number): Promise<void> {
+    await this.request({ method: 'rebase', sequence })
   }
 
   private acceptRecord(record: SessionRecord): void {

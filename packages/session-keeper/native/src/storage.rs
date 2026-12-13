@@ -26,6 +26,8 @@ impl std::error::Error for StorageBusy {}
 enum Operation {
     Append(RecordData, u64, oneshot::Sender<Result<Record>>),
     Snapshot(u64, oneshot::Sender<Result<Snapshot>>),
+    Flush(u64, oneshot::Sender<Result<Option<u64>>>),
+    Rebase(u64, oneshot::Sender<Result<()>>),
     Manifest(Manifest, oneshot::Sender<Result<()>>),
     Status(Status),
     Limit(u64, oneshot::Sender<()>),
@@ -130,6 +132,22 @@ impl Storage {
                             .and_then(|journal| journal.snapshot(after));
                         let _ = reply.send(result);
                     }
+                    Operation::Flush(before, reply) => {
+                        let result = journal.as_mut().map_or(Ok(None), |journal| {
+                            if journal.unflushed_since().is_some_and(|at| at <= before) {
+                                journal.flush()?;
+                            }
+                            Ok(journal.unflushed_since())
+                        });
+                        let _ = reply.send(result);
+                    }
+                    Operation::Rebase(sequence, reply) => {
+                        let result = journal
+                            .as_mut()
+                            .context("Journal closed")
+                            .and_then(|journal| journal.rebase(sequence));
+                        let _ = reply.send(result);
+                    }
                     Operation::Manifest(manifest, reply) => {
                         let _ = reply.send(atomic_json(&directory, "manifest.json", &manifest));
                     }
@@ -197,6 +215,18 @@ impl Storage {
     pub async fn snapshot(&self, after: u64) -> Result<Snapshot> {
         let (tx, rx) = oneshot::channel();
         self.enqueue(Operation::Snapshot(after, tx)).await?;
+        rx.await?
+    }
+    // Flushes the in-memory tail if its oldest record is at or before
+    // `before` (wall-clock ms); returns the oldest record still in memory.
+    pub async fn flush(&self, before: u64) -> Result<Option<u64>> {
+        let (tx, rx) = oneshot::channel();
+        self.enqueue(Operation::Flush(before, tx)).await?;
+        rx.await?
+    }
+    pub async fn rebase(&self, sequence: u64) -> Result<()> {
+        let (tx, rx) = oneshot::channel();
+        self.enqueue(Operation::Rebase(sequence, tx)).await?;
         rx.await?
     }
     pub async fn manifest(&self, manifest: Manifest) -> Result<()> {

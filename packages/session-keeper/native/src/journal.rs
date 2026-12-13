@@ -8,25 +8,30 @@ use std::{
     path::{Path, PathBuf},
 };
 
+// Unflushed records stay in memory. The server replaces history with a
+// screen snapshot (rebase), so most terminal output never reaches the disk.
+// Flushes append to journal.jsonl; past SEGMENT_BYTES it is compressed into a
+// checkpoint.
 const SEGMENT_BYTES: u64 = 1024 * 1024;
 const MAX_CHECKPOINTS: usize = 65_520;
-const MAX_ACTIVE_OFFSETS: usize = 65_536;
+const MAX_TAIL_RECORDS: usize = 65_536;
+pub const SCREEN_FILE: &str = "screen.bin";
 
 pub struct Journal {
     directory: PathBuf,
     active: File,
-    bytes: u64,
-    offsets: Vec<(u64, u64)>,
+    active_bytes: u64,
+    active_fence: u64,
+    tail: Vec<u8>,
+    offsets: Vec<(u64, u64, u64)>,
     archive_bytes: u64,
-    checkpoints: Vec<(PathBuf, u64)>,
-    rotation: Option<Rotation>,
+    checkpoints: Vec<(PathBuf, u64, u64)>,
+    next_checkpoint: usize,
+    pub base: u64,
     pub sequence: u64,
     pub limit_bytes: u64,
-}
-struct Rotation {
-    retired: PathBuf,
-    replacement: PathBuf,
-    moved: bool,
+    #[cfg(test)]
+    pub flushes: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 impl Journal {
     pub fn new(directory: &Path, limit_bytes: u64) -> Result<Self> {
@@ -51,14 +56,23 @@ impl Journal {
         Ok(Self {
             directory: directory.into(),
             active,
-            bytes: 0,
+            active_bytes: 0,
+            active_fence: 0,
+            tail: Vec::new(),
             offsets: Vec::new(),
             archive_bytes: 0,
             checkpoints: Vec::new(),
-            rotation: None,
+            next_checkpoint: 1,
+            base: 0,
             sequence: 0,
             limit_bytes,
+            #[cfg(test)]
+            flushes: Default::default(),
         })
+    }
+
+    fn retained_bytes(&self) -> u64 {
+        self.archive_bytes + self.active_bytes + self.tail.len() as u64
     }
 
     pub fn append(&mut self, data: RecordData, at: u64) -> Result<Record> {
@@ -69,145 +83,186 @@ impl Journal {
         };
         record.validate()?;
         let encoded = encode_jsonl(&record).context("Cannot encode journal record")?;
-        if self.rotation.is_some() {
-            self.finish_rotation()?;
-        }
-        if self.bytes >= SEGMENT_BYTES || self.offsets.len() >= MAX_ACTIVE_OFFSETS {
-            self.compact()?;
-        }
-        if self.offsets.len() >= MAX_ACTIVE_OFFSETS {
-            bail!("Terminal journal active index limit reached; increase the journal quota to allow compaction, or close the terminal");
-        }
-        if self.archive_bytes + self.bytes + encoded.len() as u64 > self.limit_bytes {
-            self.compact()?;
-            if self.archive_bytes + self.bytes + encoded.len() as u64 > self.limit_bytes {
-                bail!("Terminal journal quota reached ({} bytes). Increase TREEPORT_TERMINAL_JOURNAL_LIMIT_BYTES and restart Treeport to resume capture.", self.limit_bytes);
+        let length = encoded.len() as u64;
+        if self.tail.len() as u64 + length > SEGMENT_BYTES
+            || self.offsets.len() >= MAX_TAIL_RECORDS
+            || self.retained_bytes() + length > self.limit_bytes
+        {
+            self.flush()?;
+            if self.retained_bytes() + length > self.limit_bytes {
+                self.compact()?;
             }
         }
-        self.active.write_all_at(&encoded, self.bytes)?;
-        self.active.set_len(self.bytes + encoded.len() as u64)?;
-        self.active.sync_data()?;
-        self.offsets.push((record.sequence, self.bytes));
-        self.bytes += encoded.len() as u64;
+        if self.retained_bytes() + length > self.limit_bytes {
+            bail!("Terminal journal quota reached ({} bytes). Increase TREEPORT_TERMINAL_JOURNAL_LIMIT_BYTES and restart Treeport to resume capture.", self.limit_bytes);
+        }
+        self.offsets
+            .push((record.sequence, self.tail.len() as u64, record.at));
+        self.tail.extend_from_slice(&encoded);
         self.sequence = record.sequence;
+        if matches!(record.data, RecordData::Exit { .. }) {
+            if let Err(error) = self.flush() {
+                crate::diagnostics::report(format!(
+                    "Cannot flush the terminal exit record: {error:#}"
+                ));
+            }
+        }
         Ok(record)
     }
 
-    fn compact(&mut self) -> Result<()> {
-        if self.rotation.is_some() {
-            return self.finish_rotation();
+    // Wall-clock time of the oldest record that exists only in memory.
+    pub fn unflushed_since(&self) -> Option<u64> {
+        self.offsets.first().map(|(_, _, at)| *at)
+    }
+
+    // Makes the in-memory tail durable with one write and one sync. A failed
+    // attempt keeps the tail in memory; its partial bytes sit past the
+    // committed length and the retry overwrites them.
+    pub fn flush(&mut self) -> Result<()> {
+        if self.tail.is_empty() {
+            return Ok(());
         }
-        if self.bytes == 0 {
+        if self.active_bytes + self.tail.len() as u64 > SEGMENT_BYTES {
+            self.compact()?;
+        }
+        let end = self.active_bytes + self.tail.len() as u64;
+        self.active.write_all_at(&self.tail, self.active_bytes)?;
+        if self.active.metadata()?.len() > end {
+            self.active.set_len(end)?;
+        }
+        self.active.sync_data()?;
+        self.active_bytes = end;
+        self.active_fence = self.sequence;
+        self.tail.clear();
+        self.offsets.clear();
+        #[cfg(test)]
+        self.flushes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    // Moves journal.jsonl into a compressed checkpoint. A crash after the
+    // rename but before the truncate leaves duplicates that readers skip.
+    fn compact(&mut self) -> Result<()> {
+        if self.active_bytes == 0 {
             return Ok(());
         }
         if self.checkpoints.len() >= MAX_CHECKPOINTS {
             bail!("Terminal journal checkpoint index limit reached; close the terminal to release retained history");
         }
-        let number = self.checkpoints.len() + 1;
-        let checkpoint = self.directory.join(format!("checkpoint-{number:010}.gz"));
+        let checkpoint = self
+            .directory
+            .join(format!("checkpoint-{:010}.gz", self.next_checkpoint));
         let temporary = checkpoint.with_extension("gz.tmp");
         let output = open_regular(
             &temporary,
             OpenOptions::new().write(true).create(true).truncate(true),
         )?;
+        let mut contents = vec![0; self.active_bytes as usize];
+        self.active.read_exact_at(&mut contents, 0)?;
         let mut zip = GzEncoder::new(output, Compression::default());
-        io::copy(
-            &mut Prefix {
-                file: self.active.try_clone()?,
-                offset: 0,
-                end: self.bytes,
-            },
-            &mut zip,
-        )?;
+        zip.write_all(&contents)?;
         let output = zip.finish()?;
         let bytes = output.metadata()?.len();
-        if self.archive_bytes + bytes > self.limit_bytes {
-            drop(output);
-            fs::remove_file(temporary)?;
-            return Ok(());
-        }
         output.sync_all()?;
         drop(output);
-        let replacement = self.directory.join("journal-next.tmp");
-        // A separate empty-file sync adds a device-wide barrier on Darwin for
-        // every small-quota checkpoint, without protecting any output.
-        match fs::remove_file(&replacement) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-        drop(open_regular(
-            &replacement,
-            OpenOptions::new().read(true).write(true).create_new(true),
-        )?);
         fs::rename(temporary, &checkpoint)?;
-        self.checkpoints.push((checkpoint, self.sequence));
+        File::open(&self.directory)?.sync_all()?;
+        self.next_checkpoint += 1;
+        self.checkpoints
+            .push((checkpoint, self.active_fence, bytes));
         self.archive_bytes += bytes;
-        self.rotation = Some(Rotation {
-            retired: self.directory.join(format!("retired-{number}.jsonl")),
-            replacement,
-            moved: false,
-        });
-        self.finish_rotation()
+        self.active.set_len(0)?;
+        self.active.sync_data()?;
+        self.active_bytes = 0;
+        Ok(())
     }
 
-    fn finish_rotation(&mut self) -> Result<()> {
-        File::open(&self.directory)?.sync_all()?;
-        let rotation = self.rotation.as_mut().context("Missing rotation state")?;
-        if !rotation.moved {
-            fs::rename(self.directory.join("journal.jsonl"), &rotation.retired)?;
-            rotation.moved = true;
+    // The server has durably written a screen snapshot covering every record
+    // through `sequence`; history up to it is no longer needed for replay.
+    pub fn rebase(&mut self, sequence: u64) -> Result<()> {
+        if sequence < self.base || sequence > self.sequence {
+            bail!("Screen snapshot fence is outside the journal");
         }
-        if rotation.replacement.exists() {
-            fs::rename(&rotation.replacement, self.directory.join("journal.jsonl"))?;
+        let mut header = Vec::new();
+        BufReader::new(open_regular(
+            &self.directory.join(SCREEN_FILE),
+            OpenOptions::new().read(true),
+        )?)
+        .take(64 * 1024)
+        .read_until(b'\n', &mut header)?;
+        #[derive(serde::Deserialize)]
+        struct Header {
+            sequence: u64,
         }
-        let next = open_regular(
-            &self.directory.join("journal.jsonl"),
-            OpenOptions::new().read(true).write(true),
-        )?;
-        File::open(&self.directory)?.sync_all()?;
-        match fs::remove_file(&rotation.retired) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
+        if serde_json::from_slice::<Header>(&header)
+            .context("Cannot read the screen snapshot header")?
+            .sequence
+            != sequence
+        {
+            bail!("Screen snapshot does not cover the requested fence");
         }
-        self.active = next;
-        self.bytes = 0;
-        self.offsets.clear();
-        self.rotation = None;
+        self.base = sequence;
+        let kept = self
+            .offsets
+            .partition_point(|(record, _, _)| *record <= sequence);
+        let start = self
+            .offsets
+            .get(kept)
+            .map_or(self.tail.len() as u64, |(_, offset, _)| *offset);
+        self.tail.drain(..start as usize);
+        self.offsets.drain(..kept);
+        for entry in &mut self.offsets {
+            entry.1 -= start;
+        }
+        if self.active_bytes > 0 && self.active_fence <= sequence {
+            self.active.set_len(0)?;
+            self.active_bytes = 0;
+        }
+        let covered = self
+            .checkpoints
+            .partition_point(|(_, fence, _)| *fence <= sequence);
+        for (path, _, bytes) in self.checkpoints.drain(..covered) {
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+            self.archive_bytes -= bytes;
+        }
         Ok(())
     }
 
     pub fn snapshot(&self, after: u64) -> Result<Snapshot> {
-        if self.checkpoints.len() > MAX_CHECKPOINTS || self.offsets.len() > MAX_ACTIVE_OFFSETS {
-            bail!("Terminal journal exceeds the index limit");
+        if after < self.base {
+            bail!("Terminal history before the screen snapshot was discarded");
         }
         if after > self.sequence {
             bail!("Snapshot fence exceeds the journal");
         }
         let first = self
             .checkpoints
-            .partition_point(|(_, fence)| *fence <= after);
-        let checkpoints = self.checkpoints[first..].to_vec();
+            .partition_point(|(_, fence, _)| *fence <= after);
+        let checkpoints = self.checkpoints[first..]
+            .iter()
+            .map(|(path, fence, _)| (path.clone(), *fence))
+            .collect();
+        let mut active = Vec::new();
+        if self.active_fence > after {
+            active.resize(self.active_bytes as usize, 0);
+            self.active.read_exact_at(&mut active, 0)?;
+        }
         let index = self
             .offsets
-            .partition_point(|(sequence, _)| *sequence <= after);
+            .partition_point(|(sequence, _, _)| *sequence <= after);
         let start = self
             .offsets
             .get(index)
-            .map_or(self.bytes, |(_, offset)| *offset);
-        let active = if start < self.bytes {
-            Some(Prefix {
-                file: self.active.try_clone()?,
-                offset: start,
-                end: self.bytes,
-            })
-        } else {
-            None
-        };
+            .map_or(self.tail.len(), |(_, offset, _)| *offset as usize);
+        active.extend_from_slice(&self.tail[start..]);
         Ok(Snapshot {
             checkpoints,
-            active,
+            active: (!active.is_empty()).then_some(active),
             fence: self.sequence,
             after,
             input: None,
@@ -217,25 +272,9 @@ impl Journal {
     }
 }
 
-// dup shares an open-file-description cursor. pread gives every snapshot its
-// own offset and remains valid across rename/unlink without reopening a path.
-struct Prefix {
-    file: File,
-    offset: u64,
-    end: u64,
-}
-impl Read for Prefix {
-    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        let count = bytes.len().min((self.end - self.offset) as usize);
-        let read = self.file.read_at(&mut bytes[..count], self.offset)?;
-        self.offset += read as u64;
-        Ok(read)
-    }
-}
-
 pub struct Snapshot {
     checkpoints: Vec<(PathBuf, u64)>,
-    active: Option<Prefix>,
+    active: Option<Vec<u8>>,
     pub fence: u64,
     after: u64,
     input: Option<Box<dyn BufRead + Send>>,
@@ -254,7 +293,7 @@ impl Snapshot {
                         OpenOptions::new().read(true),
                     )?))))
                 } else if let Some(active) = self.active.take() {
-                    Some(Box::new(BufReader::new(active)))
+                    Some(Box::new(io::Cursor::new(active)))
                 } else {
                     if self.after != self.fence {
                         bail!("Terminal journal does not reach its captured fence");
@@ -349,134 +388,106 @@ pub fn open_regular(path: &Path, options: &mut OpenOptions) -> Result<File> {
 mod tests {
     use super::*;
 
-    #[test]
-    #[ignore = "opt-in durable journal throughput measurement"]
-    fn measure_durable_batches() -> Result<()> {
-        use std::time::Instant;
-        for batch in [32 * 1024, 64 * 1024, 128 * 1024] {
-            let root = tempfile::tempdir()?;
-            let mut journal = Journal::new(root.path(), 64 * SEGMENT_BYTES)?;
-            let pattern = "terminal output\r\n\x1b[32m";
-            let data = pattern.repeat(batch / pattern.len());
-            let count = 8 * 1024 * 1024 / data.len();
-            let mut latencies = Vec::new();
-            let started = Instant::now();
-            for sequence in 0..count {
-                let append = Instant::now();
-                journal.append(RecordData::Output { data: data.clone() }, sequence as u64)?;
-                latencies.push(append.elapsed().as_secs_f64() * 1000.0);
-            }
-            let elapsed = started.elapsed().as_secs_f64();
-            latencies.sort_by(f64::total_cmp);
-            let mut snapshot = journal.snapshot(0)?;
-            for _ in 0..count {
-                let record = snapshot.next_record()?.expect("durable record");
-                assert_eq!(record.data, RecordData::Output { data: data.clone() });
-            }
-            assert!(snapshot.next_record()?.is_none());
-            eprintln!(
-                "batch={} records={} MiB/s={:.2} append_p99_ms={:.2}",
-                data.len(),
-                count,
-                (data.len() * count) as f64 / elapsed / 1048576.0,
-                latencies[latencies.len() * 99 / 100]
-            );
+    fn marker(data: &str) -> RecordData {
+        RecordData::Marker { data: data.into() }
+    }
+
+    fn sequences(mut snapshot: Snapshot) -> Result<Vec<u64>> {
+        let mut sequences = Vec::new();
+        while let Some(record) = snapshot.next_record()? {
+            sequences.push(record.sequence);
         }
-        Ok(())
+        Ok(sequences)
     }
 
     #[test]
-    fn snapshots_have_independent_offsets_and_survive_rotation() -> Result<()> {
+    fn replay_spans_checkpoints_the_journal_file_and_the_memory_tail() -> Result<()> {
         let root = tempfile::tempdir()?;
         let mut journal = Journal::new(root.path(), 10 * SEGMENT_BYTES)?;
-        let first = journal.append(
-            RecordData::Output {
-                data: "a".repeat(SEGMENT_BYTES as usize),
-            },
-            1,
-        )?;
+        journal.append(marker("compacted"), 1)?;
+        journal.flush()?;
+        journal.compact()?;
+        journal.append(marker("flushed"), 2)?;
+        journal.flush()?;
         let mut old = journal.snapshot(0)?;
-        let second = journal.append(RecordData::Resize { cols: 99, rows: 35 }, 2)?;
-        let mut all = journal.snapshot(0)?;
-        let mut tail = journal.snapshot(1)?;
-        assert_eq!(tail.next_record()?, Some(second.clone()));
-        assert_eq!(all.next_record()?, Some(first.clone()));
-        assert_eq!(old.next_record()?, Some(first));
+        journal.append(RecordData::Resize { cols: 99, rows: 35 }, 3)?;
+        assert_eq!(journal.unflushed_since(), Some(3));
+        assert_eq!(sequences(journal.snapshot(0)?)?, [1, 2, 3]);
+        assert_eq!(sequences(journal.snapshot(2)?)?, [3]);
+        assert_eq!(old.next_record()?.unwrap().sequence, 1);
+        assert_eq!(old.next_record()?.unwrap().sequence, 2);
         assert_eq!(old.next_record()?, None);
-        assert_eq!(all.next_record()?, Some(second));
-        assert_eq!(all.next_record()?, None);
-        assert_eq!(tail.next_record()?, None);
+        journal.append(RecordData::Exit { exit_code: 7 }, 4)?;
+        assert_eq!(journal.unflushed_since(), None);
+        assert_eq!(
+            fs::read_to_string(root.path().join("journal.jsonl"))?
+                .lines()
+                .count(),
+            3
+        );
         Ok(())
     }
 
     #[test]
-    fn partial_uncommitted_writes_are_not_replayed_and_retry_overwrites_them() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let mut journal = Journal::new(root.path(), 10000)?;
-        let first = journal.append(
-            RecordData::Marker {
-                data: "first".into(),
-            },
-            1,
-        )?;
-        journal
-            .active
-            .write_all_at(b"{\"type\":\"output\",\"data\":\"partial", journal.bytes)?;
-        let mut snapshot = journal.snapshot(0)?;
-        assert_eq!(snapshot.next_record()?, Some(first));
-        assert_eq!(snapshot.next_record()?, None);
-        journal.append(RecordData::Exit { exit_code: 7 }, 2)?;
-        let mut tail = journal.snapshot(1)?;
-        assert!(matches!(
-            tail.next_record()?.unwrap().data,
-            RecordData::Exit { exit_code: 7 }
-        ));
-        assert_eq!(tail.next_record()?, None);
-        Ok(())
-    }
-
-    #[test]
-    fn interrupted_rotation_is_retryable_without_duplicate_checkpoints() -> Result<()> {
+    fn rebase_discards_history_covered_by_the_screen_snapshot() -> Result<()> {
         let root = tempfile::tempdir()?;
         let mut journal = Journal::new(root.path(), 10 * SEGMENT_BYTES)?;
-        journal.append(
-            RecordData::Output {
-                data: "x".repeat(SEGMENT_BYTES as usize),
-            },
-            1,
+        for at in 1..=2 {
+            journal.append(marker("compacted"), at)?;
+        }
+        journal.flush()?;
+        journal.compact()?;
+        journal.append(marker("flushed"), 3)?;
+        journal.flush()?;
+        for at in 4..=6 {
+            journal.append(marker("memory"), at)?;
+        }
+        assert!(journal.rebase(5).is_err(), "rebase without a screen file");
+        fs::write(root.path().join(SCREEN_FILE), "{\"sequence\":4}\nscreen")?;
+        assert!(journal.rebase(5).is_err(), "rebase past the screen fence");
+        fs::write(root.path().join(SCREEN_FILE), "{\"sequence\":5}\nscreen")?;
+        journal.rebase(5)?;
+        assert!(journal.checkpoints.is_empty());
+        assert_eq!(journal.archive_bytes, 0);
+        assert!(!root.path().join("checkpoint-0000000001.gz").exists());
+        assert_eq!(fs::metadata(root.path().join("journal.jsonl"))?.len(), 0);
+        assert_eq!(journal.unflushed_since(), Some(6));
+        assert_eq!(sequences(journal.snapshot(5)?)?, [6]);
+        assert!(journal.snapshot(4).is_err());
+        assert!(journal.rebase(4).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn failed_writes_keep_the_tail_and_retries_replace_partial_bytes() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut journal = Journal::new(root.path(), 10 * SEGMENT_BYTES)?;
+        let first = journal.append(marker("first"), 1)?;
+        journal.flush()?;
+        journal.active.write_all_at(
+            b"{\"type\":\"output\",\"data\":\"partial\n",
+            journal.active_bytes,
         )?;
-        let replacement = root.path().join("journal-next.tmp");
-        fs::write(&replacement, "uncommitted stale contents")?;
-        let mut stale = File::open(&replacement)?;
-        fs::create_dir(root.path().join("retired-1.jsonl"))?;
+        journal.append(RecordData::Exit { exit_code: 7 }, 2)?;
+        let retained = fs::read_to_string(root.path().join("journal.jsonl"))?;
+        assert!(!retained.contains("partial"), "{retained}");
+        assert_eq!(journal.snapshot(0)?.next_record()?, Some(first));
+
+        let data = "x".repeat(SEGMENT_BYTES as usize / 2);
+        for at in 3..=4 {
+            journal.append(RecordData::Output { data: data.clone() }, at)?;
+        }
+        let temporary = root.path().join("checkpoint-0000000001.gz.tmp");
+        fs::create_dir(&temporary)?;
         assert!(journal
-            .append(
-                RecordData::Marker {
-                    data: "next".into()
-                },
-                2
-            )
+            .append(RecordData::Output { data: data.clone() }, 5)
             .is_err());
-        assert_eq!(fs::read(&replacement)?, b"");
-        let mut retained = String::new();
-        stale.read_to_string(&mut retained)?;
-        assert_eq!(retained, "uncommitted stale contents");
-        let mut snapshot = journal.snapshot(0)?;
-        assert_eq!(snapshot.fence, 1);
-        assert_eq!(snapshot.next_record()?.unwrap().sequence, 1);
-        assert_eq!(snapshot.next_record()?, None);
-        fs::remove_dir(root.path().join("retired-1.jsonl"))?;
-        journal.append(
-            RecordData::Marker {
-                data: "next".into(),
-            },
-            2,
-        )?;
-        let mut recovered = journal.snapshot(0)?;
-        assert_eq!(recovered.fence, 2);
-        assert_eq!(recovered.next_record()?.unwrap().sequence, 1);
-        assert_eq!(recovered.next_record()?.unwrap().sequence, 2);
-        assert_eq!(recovered.next_record()?, None);
+        assert!(!root.path().join("checkpoint-0000000001.gz").exists());
+        assert_eq!(sequences(journal.snapshot(0)?)?, [1, 2, 3, 4]);
+        fs::remove_dir(&temporary)?;
+        journal.append(RecordData::Output { data }, 5)?;
+        assert_eq!(journal.checkpoints.len(), 1);
+        assert_eq!(sequences(journal.snapshot(0)?)?, [1, 2, 3, 4, 5]);
         Ok(())
     }
 
@@ -490,6 +501,7 @@ mod tests {
             },
             1,
         )?;
+        journal.flush()?;
         journal.compact()?;
         let checkpoint = &journal.checkpoints[0].0;
         let original = fs::read(checkpoint)?;

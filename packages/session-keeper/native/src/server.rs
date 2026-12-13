@@ -217,11 +217,15 @@ async fn connection(
                 }
             }
         }
+        let after = match first.command {
+            Command::Attach { after, .. } => after,
+            _ => 0,
+        };
         let status = owner.command(first.command).await?;
-        let snapshot = owner.storage.snapshot(0).await?;
+        let snapshot = owner.storage.snapshot(after).await?;
         let fence = snapshot.fence;
         response(&mut writer, first.id, Some(status), None).await?;
-        let mut sent = 0;
+        let mut sent = after;
         replay(snapshot, fence, &mut sent, &mut writer).await?;
         frame(&mut writer, &Frame::Ready { sequence: fence }).await?;
         let initial_error = owner.status.borrow().error.clone();

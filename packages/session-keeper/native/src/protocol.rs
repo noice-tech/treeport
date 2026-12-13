@@ -397,6 +397,8 @@ pub enum Command {
         token: String,
         #[serde(rename = "journalLimitBytes")]
         journal_limit_bytes: Option<u64>,
+        #[serde(default)]
+        after: u64,
     },
     Inspect {
         token: String,
@@ -427,6 +429,9 @@ pub enum Command {
     },
     Metadata {
         metadata: OpaqueString,
+    },
+    Rebase {
+        sequence: u64,
     },
 }
 #[derive(Debug, Clone, Deserialize)]
@@ -483,6 +488,7 @@ impl Request {
                             "id" | "method"
                                 | "token"
                                 | "journalLimitBytes"
+                                | "after"
                                 | "cols"
                                 | "rows"
                                 | "data"
@@ -552,13 +558,13 @@ impl Request {
         }
         // Zod strips extensions, including known names unused by this method.
         let allowed: &[&str] = match method.as_str() {
-            "attach" => &["token", "journalLimitBytes"],
+            "attach" => &["token", "journalLimitBytes", "after"],
             "inspect" | "terminate" => &["token"],
             "write" => &["data", "encoding"],
             "resize" => &["cols", "rows"],
             "signal" => &["signal"],
             "pause" => &["paused"],
-            "processed" => &["sequence"],
+            "processed" | "rebase" => &["sequence"],
             "marker" => &["data"],
             "metadata" => &["metadata"],
             _ => &[],
@@ -572,8 +578,8 @@ impl Request {
         // JSON.parse/Zod accept integral JSON numbers written as 1.0 or 1e2.
         let numbers: &[&str] = match method.as_str() {
             "resize" => &["cols", "rows"],
-            "processed" => &["sequence"],
-            "attach" => &["journalLimitBytes"],
+            "processed" | "rebase" => &["sequence"],
+            "attach" => &["journalLimitBytes", "after"],
             _ => &[],
         };
         for key in numbers {

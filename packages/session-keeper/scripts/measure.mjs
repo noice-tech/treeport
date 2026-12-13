@@ -615,7 +615,10 @@ try {
     await waitFor(async () => {
       let tail = ''
 
-      for await (const record of SessionJournal.readRetained(value.directory)) {
+      for await (const record of SessionJournal.readRetained(
+        value.directory,
+        0
+      )) {
         if (record.type === 'output') {
           tail = (tail + record.data).slice(-'DETACHED_OUTPUT\n'.length)
         }
@@ -674,7 +677,10 @@ try {
     let retained = '',
       sequence = 0
 
-    for await (const record of SessionJournal.readRetained(value.directory)) {
+    for await (const record of SessionJournal.readRetained(
+      value.directory,
+      0
+    )) {
       assert.equal(record.sequence, ++sequence)
 
       if (record.type === 'output') {
@@ -776,7 +782,10 @@ try {
 
     const records = []
 
-    for await (const record of SessionJournal.readRetained(exiting.directory)) {
+    for await (const record of SessionJournal.readRetained(
+      exiting.directory,
+      0
+    )) {
       records.push(record)
     }
 

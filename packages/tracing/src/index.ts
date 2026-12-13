@@ -245,7 +245,7 @@ export function makeTracingLayer(options: TracingOptions) {
     spanProcessor: new BatchSpanProcessor(exporter, {
       maxQueueSize: 2_048,
       maxExportBatchSize: 256,
-      scheduledDelayMillis: 250
+      scheduledDelayMillis: 1_000
     }),
     shutdownTimeout: '5 seconds'
   }))

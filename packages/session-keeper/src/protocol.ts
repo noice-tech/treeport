@@ -54,7 +54,7 @@ export type SessionManifest = z.infer<typeof sessionManifestSchema>
 
 export const sessionStatusSchema = z
   .object({
-    version: z.literal(1),
+    version: z.union([z.literal(1), z.literal(2)]),
     ownerPid: z.int().positive(),
     pid: z.int().nonnegative(),
     process: z.string(),
@@ -86,7 +86,8 @@ export const sessionRequestSchema = z.discriminatedUnion('method', [
     method: z.literal('attach'),
     id: z.string(),
     token: z.string(),
-    journalLimitBytes: z.int().positive().optional()
+    journalLimitBytes: z.int().positive().optional(),
+    after: z.int().nonnegative().optional()
   }),
   z.object({ method: z.literal('inspect'), id: z.string(), token: z.string() }),
   z.object({
@@ -119,6 +120,11 @@ export const sessionRequestSchema = z.discriminatedUnion('method', [
     sequence: z.int().nonnegative()
   }),
   z.object({ method: z.literal('marker'), id: z.string(), data: z.string() }),
+  z.object({
+    method: z.literal('rebase'),
+    id: z.string(),
+    sequence: z.int().nonnegative()
+  }),
   z.object({
     method: z.literal('metadata'),
     id: z.string(),

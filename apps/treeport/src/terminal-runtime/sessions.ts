@@ -20,6 +20,7 @@ import * as SynchronizedRef from 'effect/SynchronizedRef'
 import {
   GhosttyTerminal,
   type GhosttyProgramStatus,
+  type GhosttyTerminalCallbacks,
   TERMINAL_BACKGROUND,
   TERMINAL_FOREGROUND,
   TERMINAL_IMAGE_STORAGE_BYTES
@@ -41,6 +42,7 @@ import {
   type TerminalTitleState
 } from './contract.ts'
 import { PersistentSession } from './session-client.ts'
+import { SessionJournal } from './session-journal.ts'
 import { decodeTerminalEngineMetadata, terminalSessionName } from './api.ts'
 import {
   generateProgramResumeToken,
@@ -70,6 +72,42 @@ const IDLE_ACTIVITY: TerminalActivity = {
 }
 
 const PROGRAM_STATUS_RECORDS = 64
+const SCREEN_INTERVAL = '1 minute'
+
+const screenActivitySchema = z.object({
+  state: z.enum(['idle', 'working', 'blocked', 'done', 'error']),
+  kind: z.enum(['permission', 'question', 'auth']).nullable(),
+  progress: z.int().min(0).max(100).nullable(),
+  app: z.string().nullable(),
+  message: z.string().nullable()
+})
+
+const screenStateSchema = z.object({
+  title: z.string().nullable(),
+  commandTitle: z.string().nullable(),
+  commandRunning: z.boolean().nullable(),
+  launchRunning: z.boolean(),
+  commandLine: z.string().nullable(),
+  pwd: z.string().nullable(),
+  resume: z
+    .object({
+      argv: z.array(z.string()).readonly(),
+      cwd: z.string().nullable()
+    })
+    .nullable(),
+  activityMode: z.enum(['progress', 'program']),
+  activity: screenActivitySchema.extend({ since: z.string().nullable() }),
+  statusRecords: z.array(z.tuple([z.string(), screenActivitySchema])),
+  attention: z
+    .object({
+      sequence: z.int(),
+      at: z.string(),
+      reason: z.enum(['bell', 'done', 'blocked', 'error'])
+    })
+    .nullable(),
+  attentionBatch: z.int(),
+  cellSize: z.object({ width: z.number(), height: z.number() })
+})
 
 const PROGRAM_STATUS_RANK = ['blocked', 'error', 'working', 'done', 'idle']
 const HOST_PARSER_HIGH_WATERMARK = 1024 * 1024
@@ -193,6 +231,7 @@ interface HostedTerminalSession extends Omit<HostedTerminal, 'status'> {
   readonly pty: IPty | PersistentSession
   replaying: boolean
   processingSequence: number
+  screenSequence: number
   processingTime: number
   readonly terminal: GhosttyTerminal
   stdinDisabled: boolean
@@ -1070,7 +1109,7 @@ export class TerminalHostSessions {
             childScope,
             Effect.sync(() => markerDisposable.dispose())
           )
-          yield* nodePromise(() => owner.connect())
+          yield* nodePromise(() => owner.connect(ownedSession.screenSequence))
           yield* nodePromise(() => owner.ready)
           owner.pause()
           yield* this.drainParser(ownedSession).pipe(
@@ -1102,6 +1141,11 @@ export class TerminalHostSessions {
             owner.archived || ownedSession.status !== 'running'
           owner.resume()
           yield* nodePromise(() => owner.activate())
+
+          yield* Effect.forkIn(
+            this.screenWorker(ownedSession, owner),
+            childScope
+          )
         }
 
         if (ownedSession.specPath) {
@@ -1389,176 +1433,195 @@ export class TerminalHostSessions {
       const ghosttyModule = yield* nodePromise(loadGhosttyVtModule)
       let hosted: HostedTerminalSession | null = null
 
-      const terminal = GhosttyTerminal.create(
-        ghosttyModule,
-        size.cols,
-        size.rows,
-        {
-          scrollbackLines: HOST_SCROLLBACK_LINES,
-          continuationBytes: HOST_CONTINUATION_BYTES,
-          imageStorageBytes: TERMINAL_IMAGE_STORAGE_BYTES,
-          foreground: TERMINAL_FOREGROUND,
-          background: TERMINAL_BACKGROUND
+      const screen = retainedOwner
+        ? yield* nodePromise(() =>
+            SessionJournal.readScreen(retainedOwner.directory)
+          )
+        : null
+
+      const terminalOptions = {
+        scrollbackLines: HOST_SCROLLBACK_LINES,
+        continuationBytes: HOST_CONTINUATION_BYTES,
+        imageStorageBytes: TERMINAL_IMAGE_STORAGE_BYTES,
+        foreground: TERMINAL_FOREGROUND,
+        background: TERMINAL_BACKGROUND
+      }
+
+      const terminalCallbacks: GhosttyTerminalCallbacks = {
+        writePty: (data) => {
+          if (
+            hosted &&
+            hosted.status === 'running' &&
+            !hosted.stdinDisabled &&
+            (!hosted.replaying ||
+              (hosted.pty instanceof PersistentSession &&
+                hosted.processingSequence > hosted.pty.processedSequence)) &&
+            hosted.queryAuthorityAttachmentId === null
+          ) {
+            hosted.pty.write(Buffer.from(data).toString())
+          }
         },
-        {
-          writePty: (data) => {
-            if (
-              hosted &&
-              hosted.status === 'running' &&
-              !hosted.stdinDisabled &&
-              (!hosted.replaying ||
-                (hosted.pty instanceof PersistentSession &&
-                  hosted.processingSequence > hosted.pty.processedSequence)) &&
-              hosted.queryAuthorityAttachmentId === null
-            ) {
-              hosted.pty.write(Buffer.from(data).toString())
-            }
-          },
-          bell: () => {
-            if (!hosted) {
-              return
-            }
+        bell: () => {
+          if (!hosted) {
+            return
+          }
 
-            if (hosted.replaying) {
-              raiseAttention(
-                hosted,
-                'bell',
-                hosted.processingTime,
-                hosted.processingSequence
-              )
+          if (hosted.replaying) {
+            raiseAttention(
+              hosted,
+              'bell',
+              hosted.processingTime,
+              hosted.processingSequence
+            )
 
-              return
-            }
+            return
+          }
 
-            Queue.unsafeOffer(hosted.runtimeCommands, {
-              _tag: 'Bell',
-              at: hosted.processingTime,
-              batch: hosted.processingSequence
-            })
-          },
-          titleChanged: () => {
-            if (hosted) {
-              hosted.title = terminal.title() || null
+          Queue.unsafeOffer(hosted.runtimeCommands, {
+            _tag: 'Bell',
+            at: hosted.processingTime,
+            batch: hosted.processingSequence
+          })
+        },
+        titleChanged: () => {
+          if (hosted) {
+            hosted.title = terminal.title() || null
 
-              if (hosted.commandRunning) {
-                hosted.commandTitle = hosted.title
-              }
-
-              Queue.unsafeOffer(hosted.runtimeCommands, { _tag: 'TitleState' })
-            }
-          },
-          pwdChanged: () => {
-            if (hosted) {
-              hosted.pwd = describeDirectory(terminal.pwd())
-              Queue.unsafeOffer(hosted.runtimeCommands, { _tag: 'TitleState' })
-            }
-          },
-          semanticPrompt: (event) => {
-            const command =
-              event.command
-                .replace(/\p{Cc}/gu, '')
-                .trim()
-                .slice(0, 256) || null
-
-            // EXTERNAL: Programs such as pi mark their own message zones with
-            // bare 133;A/B/C. Only a shell reports a command line or an exit.
-            if (
-              !hosted ||
-              (event.kind === 'outputStart'
-                ? !command
-                : event.kind !== 'commandEnd')
-            ) {
-              return
+            if (hosted.commandRunning) {
+              hosted.commandTitle = hosted.title
             }
 
-            // EXTERNAL: Shells report 133;D at their first prompt, before the
-            // launched command starts.
-            hosted.launchRunning &&=
-              event.kind === 'outputStart' || !hosted.commandRunning
-            hosted.commandRunning = event.kind === 'outputStart'
-            hosted.commandTitle = null
-            hosted.foreground = null
-            hosted.commandLine = hosted.commandRunning ? command : null
             Queue.unsafeOffer(hosted.runtimeCommands, { _tag: 'TitleState' })
+          }
+        },
+        pwdChanged: () => {
+          if (hosted) {
+            hosted.pwd = describeDirectory(terminal.pwd())
+            Queue.unsafeOffer(hosted.runtimeCommands, { _tag: 'TitleState' })
+          }
+        },
+        semanticPrompt: (event) => {
+          const command =
+            event.command
+              .replace(/\p{Cc}/gu, '')
+              .trim()
+              .slice(0, 256) || null
 
-            if (event.kind === 'commandEnd') {
-              if (hosted.resume !== null) {
-                hosted.resume = null
+          // EXTERNAL: Programs such as pi mark their own message zones with
+          // bare 133;A/B/C. Only a shell reports a command line or an exit.
+          if (
+            !hosted ||
+            (event.kind === 'outputStart'
+              ? !command
+              : event.kind !== 'commandEnd')
+          ) {
+            return
+          }
 
-                if (!hosted.replaying && hosted.resumeStatePath) {
-                  Queue.unsafeOffer(hosted.runtimeCommands, {
-                    _tag: 'PersistResume',
-                    resume: null
-                  })
-                }
+          // EXTERNAL: Shells report 133;D at their first prompt, before the
+          // launched command starts.
+          hosted.launchRunning &&=
+            event.kind === 'outputStart' || !hosted.commandRunning
+          hosted.commandRunning = event.kind === 'outputStart'
+          hosted.commandTitle = null
+          hosted.foreground = null
+          hosted.commandLine = hosted.commandRunning ? command : null
+          Queue.unsafeOffer(hosted.runtimeCommands, { _tag: 'TitleState' })
+
+          if (event.kind === 'commandEnd') {
+            if (hosted.resume !== null) {
+              hosted.resume = null
+
+              if (!hosted.replaying && hosted.resumeStatePath) {
+                Queue.unsafeOffer(hosted.runtimeCommands, {
+                  _tag: 'PersistResume',
+                  resume: null
+                })
               }
-
-              Queue.unsafeOffer(hosted.runtimeCommands, {
-                _tag: 'Prompt',
-                at: hosted.processingTime,
-                batch: hosted.processingSequence,
-                replaying: hosted.replaying
-              })
             }
-          },
-          progress: (state, value) => {
-            if (!hosted) {
-              return
-            }
-
-            const progressState =
-              (['idle', 'working', 'error', 'working', 'working'] as const)[
-                state
-              ] ?? 'idle'
 
             Queue.unsafeOffer(hosted.runtimeCommands, {
-              _tag: 'Progress',
-              state: progressState,
-              progress:
-                progressState === 'working' && value >= 0
-                  ? Math.min(100, value)
-                  : null,
-              at: hosted.processingTime
+              _tag: 'Prompt',
+              at: hosted.processingTime,
+              batch: hosted.processingSequence,
+              replaying: hosted.replaying
             })
-          },
-          programStatus: (report) => {
-            if (hosted) {
-              Queue.unsafeOffer(hosted.runtimeCommands, {
-                _tag: 'ProgramStatus',
-                report,
-                at: hosted.processingTime,
-                batch: hosted.processingSequence,
-                replaying: hosted.replaying
-              })
-            }
-          },
-          reset: () => {
-            if (hosted) {
-              hosted.resumeScanner.reset()
+          }
+        },
+        progress: (state, value) => {
+          if (!hosted) {
+            return
+          }
 
-              if (hosted.resume !== null) {
-                hosted.resume = null
+          const progressState =
+            (['idle', 'working', 'error', 'working', 'working'] as const)[
+              state
+            ] ?? 'idle'
 
-                if (!hosted.replaying && hosted.resumeStatePath) {
-                  Queue.unsafeOffer(hosted.runtimeCommands, {
-                    _tag: 'PersistResume',
-                    resume: null
-                  })
-                }
+          Queue.unsafeOffer(hosted.runtimeCommands, {
+            _tag: 'Progress',
+            state: progressState,
+            progress:
+              progressState === 'working' && value >= 0
+                ? Math.min(100, value)
+                : null,
+            at: hosted.processingTime
+          })
+        },
+        programStatus: (report) => {
+          if (hosted) {
+            Queue.unsafeOffer(hosted.runtimeCommands, {
+              _tag: 'ProgramStatus',
+              report,
+              at: hosted.processingTime,
+              batch: hosted.processingSequence,
+              replaying: hosted.replaying
+            })
+          }
+        },
+        reset: () => {
+          if (hosted) {
+            hosted.resumeScanner.reset()
+
+            if (hosted.resume !== null) {
+              hosted.resume = null
+
+              if (!hosted.replaying && hosted.resumeStatePath) {
+                Queue.unsafeOffer(hosted.runtimeCommands, {
+                  _tag: 'PersistResume',
+                  resume: null
+                })
               }
-
-              Queue.unsafeOffer(hosted.runtimeCommands, {
-                _tag: 'Reset',
-                at: hosted.processingTime,
-                batch: hosted.processingSequence,
-                replaying: hosted.replaying
-              })
             }
-          },
-          renderHold: null,
-          clipboardWrite: null
-        }
-      )
+
+            Queue.unsafeOffer(hosted.runtimeCommands, {
+              _tag: 'Reset',
+              at: hosted.processingTime,
+              batch: hosted.processingSequence,
+              replaying: hosted.replaying
+            })
+          }
+        },
+        renderHold: null,
+        clipboardWrite: null
+      }
+
+      const terminal = screen
+        ? GhosttyTerminal.restore(
+            ghosttyModule,
+            screen.data,
+            terminalOptions,
+            terminalCallbacks
+          )
+        : GhosttyTerminal.create(
+            ghosttyModule,
+            size.cols,
+            size.rows,
+            terminalOptions,
+            terminalCallbacks
+          )
+
+      terminal.restoreHistory(Number.POSITIVE_INFINITY)
 
       yield* Scope.addFinalizer(
         childScope,
@@ -1707,7 +1770,8 @@ export class TerminalHostSessions {
         attentionBatch: -1,
         pty: child,
         replaying: child instanceof PersistentSession,
-        processingSequence: 0,
+        processingSequence: screen?.sequence ?? 0,
+        screenSequence: screen?.sequence ?? 0,
         processingTime: Date.now(),
         terminal,
         stdinDisabled: false,
@@ -1718,7 +1782,7 @@ export class TerminalHostSessions {
         output,
         runtime,
         pendingFences: new Set(),
-        outputSequence: 0,
+        outputSequence: screen?.sequence ?? 0,
         parserQueuedBytes: 0,
         parserPaused: false,
         boundaryPauseCount: 0,
@@ -1728,6 +1792,27 @@ export class TerminalHostSessions {
       }
 
       hosted = session
+
+      if (screen) {
+        const state = screenStateSchema.parse(screen.state)
+        Object.assign(session, {
+          ...state,
+          statusRecords: new Map(state.statusRecords)
+        })
+
+        if (
+          state.activityMode === 'progress' &&
+          (state.activity.state === 'working' ||
+            state.activity.state === 'error')
+        ) {
+          Queue.unsafeOffer(session.runtimeCommands, {
+            _tag: 'Progress',
+            state: state.activity.state,
+            progress: state.activity.progress,
+            at: Date.now()
+          })
+        }
+      }
 
       yield* Scope.addFinalizer(
         childScope,
@@ -1971,6 +2056,79 @@ export class TerminalHostSessions {
         Queue.unsafeOffer(session.runtimeCommands, { _tag: 'TitleState' })
       }
     })
+  }
+
+  private screenWorker(
+    session: HostedTerminalSession,
+    owner: PersistentSession
+  ): Effect.Effect<void> {
+    return Effect.forever(
+      Effect.sleep(SCREEN_INTERVAL).pipe(
+        Effect.zipRight(this.saveScreen(session, owner))
+      )
+    )
+  }
+
+  private saveScreen(
+    session: HostedTerminalSession,
+    owner: PersistentSession
+  ): Effect.Effect<void> {
+    return Effect.gen(this, function* () {
+      if (
+        !owner.supportsRebase ||
+        session.status !== 'running' ||
+        owner.sequence <= session.screenSequence
+      ) {
+        return
+      }
+
+      const captured = yield* this.withBoundary(
+        session,
+        Effect.gen(this, function* () {
+          yield* this.drainParser(session)
+
+          if (session.status !== 'running') {
+            return null
+          }
+
+          return {
+            sequence: owner.sequence,
+            state: {
+              title: session.title,
+              commandTitle: session.commandTitle,
+              commandRunning: session.commandRunning,
+              launchRunning: session.launchRunning,
+              commandLine: session.commandLine,
+              pwd: session.pwd,
+              resume: session.resume,
+              activityMode: session.activityMode,
+              activity: session.activity,
+              statusRecords: [...session.statusRecords],
+              attention: session.attention,
+              attentionBatch: session.attentionBatch,
+              cellSize: session.cellSize
+            } satisfies z.input<typeof screenStateSchema>,
+            data: session.terminal.snapshot()
+          }
+        })
+      )
+
+      if (!captured) {
+        return
+      }
+
+      yield* nodePromise(async () => {
+        await SessionJournal.writeScreen(owner.directory, captured)
+        await owner.rebase(captured.sequence)
+      })
+      session.screenSequence = captured.sequence
+    }).pipe(
+      Effect.catchAll((error) =>
+        Effect.logWarning('Failed to save the terminal screen').pipe(
+          Effect.annotateLogs({ terminalId: session.id, cause: error.message })
+        )
+      )
+    )
   }
 
   private foregroundWorker(
@@ -3215,6 +3373,7 @@ export class TerminalHostSessions {
                   Effect.catchAll(() => Effect.void)
                 )
                 owner.resume()
+                yield* this.saveScreen(session, owner)
                 const fence = session.processingSequence
                 yield* nodePromise(() => owner.flushRequests(fence)).pipe(
                   Effect.catchAll(() => Effect.void)

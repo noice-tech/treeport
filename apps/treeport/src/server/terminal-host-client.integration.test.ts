@@ -664,27 +664,14 @@ child.once('exit', (code) => process.exit(code ?? 1))
     expect(processExists(ownerPid)).toBe(true)
     expect(processExists(commandPid)).toBe(true)
 
-    const detachedJournal = await fs.readFile(
-      path.join(sessionDirectory, 'journal.jsonl'),
-      'utf8'
-    )
-
-    const detachedSequence = JSON.parse(
-      detachedJournal.trim().split('\n').at(-1)!
-    ).sequence as number
+    const detachedKeeper = await PersistentSession.open(sessionDirectory)
+    const detachedSequence = (await detachedKeeper.inspect()).sequence
 
     await fs.writeFile(path.join(root, 'offline-query'), '')
-    await waitFor(async () => {
-      const journal = await fs.readFile(
-        path.join(sessionDirectory, 'journal.jsonl'),
-        'utf8'
-      )
-
-      return journal
-        .split('\n')
-        .filter(Boolean)
-        .some((line) => JSON.parse(line).sequence > detachedSequence)
-    }, 'The detached session stopped capturing output')
+    await waitFor(
+      async () => (await detachedKeeper.inspect()).sequence > detachedSequence,
+      'The detached session stopped capturing output'
+    )
 
     const restartedDaemon = await connectOrStartTerminalHost(options)
     clients.add(restartedDaemon)
@@ -969,7 +956,7 @@ child.once('exit', (code) => process.exit(code ?? 1))
     )
 
     hostPids.add(archiveStatus.ownerPid)
-    process.kill(archiveStatus.ownerPid, 'SIGKILL')
+    process.kill(archiveStatus.ownerPid, 'SIGTERM')
     await waitFor(
       () => !processExists(archiveStatus.ownerPid),
       'The private archive keeper did not exit'

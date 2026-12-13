@@ -18,7 +18,7 @@ afterEach(async () => {
 async function readHistory(root: string): Promise<SessionRecord[]> {
   const records: SessionRecord[] = []
 
-  for await (const record of SessionJournal.readRetained(root)) {
+  for await (const record of SessionJournal.readRetained(root, 0)) {
     records.push(record)
   }
 
@@ -100,7 +100,7 @@ it.each(['valid', 'crc', 'truncated', 'empty', 'partial-record'] as const)(
 
     const checkpoint = path.join(root, 'checkpoint-0000000001.gz')
     await fs.writeFile(checkpoint, bytes)
-    const records = SessionJournal.readRetained(root)
+    const records = SessionJournal.readRetained(root, 0)
 
     try {
       if (kind === 'valid') {
@@ -140,7 +140,7 @@ it('keeps recovery bounded to the history captured before path replacement or gr
     file,
     [first, second].map((record) => JSON.stringify(record) + '\n').join('')
   )
-  const records = SessionJournal.readRetained(root)
+  const records = SessionJournal.readRetained(root, 0)
 
   try {
     expect((await records.next()).value).toEqual(first)
