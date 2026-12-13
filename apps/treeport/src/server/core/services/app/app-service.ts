@@ -677,6 +677,7 @@ export class AppService {
         worktreeId,
         definitionId,
         title: definition.title,
+        icon: definition.icon,
         launch: normalized.launch,
         permissions: definition.permissions,
         sandbox: definition.sandbox,
@@ -827,6 +828,7 @@ export class AppService {
           launchCwd: normalized.launch.cwd,
           updatedAt
         },
+        definition.icon,
         definition.permissions,
         true,
         definition.sandbox.enabled
@@ -1032,6 +1034,7 @@ export class AppService {
 
       const app = mapWebApp(
         appRow,
+        definition?.icon ?? null,
         definition?.permissions ?? [],
         permissionsGranted,
         definition?.sandbox.enabled ?? true
@@ -1468,6 +1471,7 @@ function mapBrowserApp(row: typeof browserApps.$inferSelect): BrowserApp {
 
 function mapWebApp(
   row: typeof webApps.$inferSelect,
+  icon: string | null = null,
   permissions: WebAppPermission[] = [],
   permissionsGranted = permissions.length === 0,
   sandboxEnabled = true
@@ -1487,6 +1491,7 @@ function mapWebApp(
     worktreeId: row.worktreeId,
     definitionId: row.definitionId,
     title: row.title,
+    icon,
     launch: {
       input: parsedInput,
       cwd: row.launchCwd

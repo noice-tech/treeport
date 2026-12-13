@@ -229,6 +229,7 @@ export const webAppSchema = Schema.Struct({
   worktreeId: Schema.String,
   definitionId: Schema.String,
   title: Schema.String,
+  icon: nullableStringSchema,
   launch: webAppLaunchSchema,
   permissions: Schema.mutable(Schema.Array(webAppPermissionSchema)),
   sandbox: webAppSandboxSchema,
