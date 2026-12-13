@@ -1487,7 +1487,7 @@ export class PackageSystem {
           )
         }
       }.bind(this)
-    )
+    ).pipe(Effect.withTracerEnabled(false))
   }
 
   private reconcileProject(
@@ -1672,7 +1672,7 @@ export class PackageSystem {
           })
         )
       }.bind(this)
-    )
+    ).pipe(Effect.withTracerEnabled(false))
   }
 
   private context(

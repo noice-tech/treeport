@@ -164,7 +164,7 @@ export async function main(
                   service.runEffect(
                     Effect.flatMap(PackageSystemPort, (packages) =>
                       packages.services()
-                    ).pipe(Effect.withTracerEnabled(false))
+                    )
                   ),
                 pruneDecorationSources: (sources) =>
                   service.runEffect(
