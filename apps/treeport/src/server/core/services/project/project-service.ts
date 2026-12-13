@@ -30,6 +30,7 @@ import {
 } from '../infrastructure/ports.ts'
 import { DatabasePort } from '../../database.ts'
 import { TerminalState } from '../terminal/terminal-state.ts'
+import { terminateDetachedWorktreeProcesses } from '../worktree/worktree-process-cleanup.ts'
 import { ProjectDirectoryService } from './project-directory-service.ts'
 import { ProjectFolderIdentities } from './project-folder-identities.ts'
 import { ProjectStore } from './project-store.ts'
@@ -612,6 +613,7 @@ export class ProjectService {
                 worktree.id,
                 yield* terminalHost.killWorktree(worktree.id).pipe(Effect.orDie)
               )
+              yield* terminateDetachedWorktreeProcesses(worktree.id)
             }
 
             yield* database

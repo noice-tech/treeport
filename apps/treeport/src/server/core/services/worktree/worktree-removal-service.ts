@@ -36,6 +36,7 @@ import { DatabasePort } from '../../database.ts'
 import { GitPort } from '../../git.ts'
 import { ProjectStore } from '../project/project-store.ts'
 import { TerminalState } from '../terminal/terminal-state.ts'
+import { terminateDetachedWorktreeProcesses } from './worktree-process-cleanup.ts'
 
 const now = (): string => new Date().toISOString()
 
@@ -81,6 +82,12 @@ function removalErrorMessage(error: RemovalExecutionError): string {
   return error.cause instanceof Error
     ? error.cause.message
     : String(error.cause)
+}
+
+function isDirectoryNotEmptyError(error: RemovalExecutionError): boolean {
+  return /\bDirectory not empty\b|\bENOTEMPTY\b/iu.test(
+    removalErrorMessage(error)
+  )
 }
 
 interface CheckoutCleanupResult {
@@ -136,7 +143,8 @@ export class WorktreeRemovalService {
   private authorizedCheckoutError(
     checkoutPath: string,
     identity: RemovalCheckoutIdentity | null,
-    acceptedPath = checkoutPath
+    acceptedPath = checkoutPath,
+    options: { readonly allowMissingGitMarker?: boolean } = {}
   ): Effect.Effect<string | null> {
     const checkoutStat = this.checkoutStat.bind(this)
 
@@ -161,6 +169,11 @@ export class WorktreeRemovalService {
 
       const markerPath = path.join(checkoutPath, '.git')
       const markerStat = yield* checkoutStat(markerPath)
+
+      if (!markerStat && options.allowMissingGitMarker) {
+        return null
+      }
+
       let marker: string | null = null
 
       if (markerStat?.isFile()) {
@@ -187,7 +200,8 @@ export class WorktreeRemovalService {
 
   private removeAuthorizedCheckout(
     checkoutPath: string,
-    identity: RemovalCheckoutIdentity | null
+    identity: RemovalCheckoutIdentity | null,
+    options: { readonly allowMissingGitMarker?: boolean } = {}
   ): Effect.Effect<CheckoutCleanupResult> {
     const authorizedCheckoutError = this.authorizedCheckoutError.bind(this)
     const checkoutStat = this.checkoutStat.bind(this)
@@ -211,7 +225,8 @@ export class WorktreeRemovalService {
         const quarantineError = yield* authorizedCheckoutError(
           quarantinePath,
           identity,
-          checkoutPath
+          checkoutPath,
+          options
         )
 
         if (quarantineError) {
@@ -223,7 +238,9 @@ export class WorktreeRemovalService {
       } else {
         const authorizationError = yield* authorizedCheckoutError(
           checkoutPath,
-          identity
+          identity,
+          checkoutPath,
+          options
         )
 
         if (authorizationError) {
@@ -259,7 +276,8 @@ export class WorktreeRemovalService {
         const quarantineError = yield* authorizedCheckoutError(
           quarantinePath,
           identity,
-          checkoutPath
+          checkoutPath,
+          options
         )
 
         if (quarantineError) {
@@ -285,7 +303,13 @@ export class WorktreeRemovalService {
 
       const removal = yield* Effect.either(
         Effect.tryPromise({
-          try: () => fs.rm(quarantinePath, { recursive: true, force: true }),
+          try: () =>
+            fs.rm(quarantinePath, {
+              recursive: true,
+              force: true,
+              maxRetries: 5,
+              retryDelay: 100
+            }),
           catch: (cause) => cause
         })
       )
@@ -991,6 +1015,7 @@ export class WorktreeRemovalService {
       let gitRemoved =
         request.phase === 'git_removed' || request.phase === 'cleanup_pending'
 
+      let allowMissingGitMarker = false
       let retiredNow = false
 
       const workflow = Effect.gen(function* () {
@@ -1049,6 +1074,16 @@ export class WorktreeRemovalService {
           yield* removalEffect(
             terminalHost.killWorktree(lockedWorktreeId).pipe(Effect.asVoid)
           )
+
+          const terminatedDetachedPids =
+            yield* terminateDetachedWorktreeProcesses(lockedWorktreeId)
+
+          if (terminatedDetachedPids.length > 0) {
+            yield* Effect.logInfo(
+              'Terminated detached worktree processes before removal'
+            ).pipe(Effect.annotateLogs({ pids: terminatedDetachedPids }))
+          }
+
           yield* persistPhase('terminals_stopped')
 
           const cleanupAlreadyCompleted =
@@ -1307,13 +1342,71 @@ export class WorktreeRemovalService {
                   git.pruneWorktrees(project.repositoryPath)
                 )
               } else {
-                yield* removalAdapter(
-                  git.removeWorktree(
-                    project.repositoryPath,
-                    preview.path,
-                    force
+                const maxRemoveAttempts = 3
+
+                for (
+                  let attempt = 0;
+                  attempt < maxRemoveAttempts;
+                  attempt += 1
+                ) {
+                  const attemptResult = yield* Effect.either(
+                    removalAdapter(
+                      git.removeWorktree(
+                        project.repositoryPath,
+                        preview.path,
+                        force
+                      )
+                    )
                   )
-                )
+
+                  if (Either.isRight(attemptResult)) {
+                    break
+                  }
+
+                  const removeError = attemptResult.left
+
+                  if (!isDirectoryNotEmptyError(removeError)) {
+                    return yield* Effect.fail(removeError)
+                  }
+
+                  const sweptPids =
+                    yield* terminateDetachedWorktreeProcesses(lockedWorktreeId)
+
+                  if (sweptPids.length > 0) {
+                    yield* Effect.logInfo(
+                      'Terminated detached worktree processes after Directory not empty'
+                    ).pipe(Effect.annotateLogs({ pids: sweptPids }))
+                  }
+
+                  const afterError = (yield* removalAdapter(
+                    git.listWorktrees(project.repositoryPath)
+                  )).find((item) => item.path === preview.path)
+
+                  if (!afterError) {
+                    allowMissingGitMarker = true
+                    break
+                  }
+
+                  const markerStillPresent = Boolean(
+                    yield* removalEffect(
+                      checkoutStat(path.join(preview.path, '.git'))
+                    )
+                  )
+
+                  if (afterError.prunable || !markerStillPresent) {
+                    yield* removalAdapter(
+                      git.pruneWorktrees(project.repositoryPath)
+                    )
+                    allowMissingGitMarker = true
+                    break
+                  }
+
+                  if (attempt < maxRemoveAttempts - 1) {
+                    yield* Effect.sleep(150)
+                  } else {
+                    return yield* Effect.fail(removeError)
+                  }
+                }
               }
 
               const stillReported = (yield* removalAdapter(
@@ -1321,7 +1414,7 @@ export class WorktreeRemovalService {
               )).some(
                 (item) =>
                   item.path === preview.path &&
-                  (request.prunable
+                  (request.prunable || allowMissingGitMarker
                     ? item.prunable
                     : item.gitWorktreeKey === acceptedKey)
               )
@@ -1424,7 +1517,9 @@ export class WorktreeRemovalService {
 
           for (let attempt = 0; attempt < 3; attempt += 1) {
             cleanup = yield* removalEffect(
-              removeAuthorizedCheckout(preview.path, checkoutIdentity)
+              removeAuthorizedCheckout(preview.path, checkoutIdentity, {
+                allowMissingGitMarker
+              })
             ).pipe(
               Effect.match({
                 onFailure: (error) => ({
