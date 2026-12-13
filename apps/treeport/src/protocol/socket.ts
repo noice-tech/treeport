@@ -55,6 +55,7 @@ const webAppSnapshotSchema = Schema.Struct({
   worktreeId: identifierSchema,
   definitionId: identifierSchema,
   title: nonEmptyString(),
+  icon: Schema.NullOr(Schema.String),
   launch: Schema.Struct({
     input: Schema.NullOr(
       Schema.mutable(

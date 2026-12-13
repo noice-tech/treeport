@@ -624,6 +624,7 @@ export class ProjectSnapshotService {
 
                       return mapWebApp(
                         app,
+                        definition?.icon ?? null,
                         definition?.permissions ?? [],
                         definition?.permissionsGranted ?? false,
                         definition?.sandbox.enabled ?? true
@@ -697,6 +698,7 @@ function mapBrowserApp(row: typeof browserApps.$inferSelect): BrowserApp {
 
 function mapWebApp(
   row: typeof webApps.$inferSelect,
+  icon: string | null = null,
   permissions: WebAppPermission[] = [],
   permissionsGranted = permissions.length === 0,
   sandboxEnabled = true
@@ -716,6 +718,7 @@ function mapWebApp(
     worktreeId: row.worktreeId,
     definitionId: row.definitionId,
     title: row.title,
+    icon,
     launch: { input: parsedInput, cwd: row.launchCwd },
     permissions,
     sandbox: {

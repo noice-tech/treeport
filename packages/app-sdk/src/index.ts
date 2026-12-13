@@ -23,6 +23,7 @@ export interface WebApp {
   worktreeId: string
   definitionId: string
   title: string
+  icon: string | null
   launch: WebAppLaunch
   permissions: WebAppPermission[]
   sandbox: {

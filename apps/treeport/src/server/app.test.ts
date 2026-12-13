@@ -352,6 +352,7 @@ function fixture(webDist = '/missing') {
         worktreeId,
         definitionId: 'project:review',
         title: 'Review',
+        icon: null,
         launch: {
           input: { path: 'output/demo.mp4' },
           cwd: 'packages/preview'
@@ -373,6 +374,7 @@ function fixture(webDist = '/missing') {
         worktreeId: 'wt_1',
         definitionId: 'project:review',
         title: 'Review',
+        icon: null,
         launch: { input: null, cwd: null },
         permissions: [],
         sandbox: { enabled: true, allowSameOrigin: false },

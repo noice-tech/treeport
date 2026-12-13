@@ -1289,7 +1289,7 @@ export function WorkspaceTree({
                                           )
                                         ) : (
                                           <WebAppIcon
-                                            icon={null}
+                                            icon={app.icon}
                                             className="size-4! min-[701px]:size-3.5!"
                                           />
                                         )}
