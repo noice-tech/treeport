@@ -90,8 +90,13 @@ impl Journal {
                 bail!("Terminal journal quota reached ({} bytes). Increase TREEPORT_TERMINAL_JOURNAL_LIMIT_BYTES and restart Treeport to resume capture.", self.limit_bytes);
             }
         }
+        let end = self.bytes + encoded.len() as u64;
         self.active.write_all_at(&encoded, self.bytes)?;
-        self.active.set_len(self.bytes + encoded.len() as u64)?;
+        // A failed earlier write can leave an uncommitted tail past `end`.
+        // Truncating only then avoids an inode update on every append.
+        if self.active.metadata()?.len() > end {
+            self.active.set_len(end)?;
+        }
         self.unsynced = true;
         self.offsets.push((record.sequence, self.bytes));
         self.bytes += encoded.len() as u64;
