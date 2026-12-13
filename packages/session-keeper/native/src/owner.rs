@@ -20,9 +20,10 @@ use tokio::{
 // Disk writes must stay bounded however chatty a terminal is. Output after a
 // quiet period is appended at once (keystroke echo stays immediate); output
 // that follows within the window coalesces into one record per window.
-// Appends are not durable until the periodic sync, at most once per interval.
+// Records live in memory until the server replaces them with a screen
+// snapshot; only records older than the age limit are flushed to disk.
 const OUTPUT_WINDOW: Duration = Duration::from_millis(100);
-const SYNC_INTERVAL: Duration = Duration::from_secs(1);
+const UNFLUSHED_MAX_AGE: Duration = Duration::from_secs(120);
 
 struct Control {
     command: Command,
@@ -42,7 +43,7 @@ pub struct Handle {
 impl Handle {
     pub fn start(manifest: Manifest, pty: Pty, storage: Storage) -> Self {
         let status = Status {
-            version: 1,
+            version: 2,
             owner_pid: std::process::id(),
             pid: pty.pid,
             process: manifest.argv[0].clone(),
@@ -98,7 +99,7 @@ impl Handle {
                 pending: None,
                 output: None,
                 next_output: Deadline::now(),
-                sync_at: None,
+                flush_at: None,
                 eof: false,
                 exited: false,
                 exit_code: None,
@@ -150,7 +151,7 @@ struct Owner {
     pending: Option<(RecordData, u64)>,
     output: Option<(String, u64, u64)>,
     next_output: Deadline,
-    sync_at: Option<Deadline>,
+    flush_at: Option<Deadline>,
     eof: bool,
     exited: bool,
     exit_code: Option<i32>,
@@ -263,8 +264,8 @@ impl Owner {
         let storage = self.storage.clone();
         match self.wait_storage(storage.append(data.clone(), at)).await {
             Ok(record) => {
-                self.sync_at
-                    .get_or_insert_with(|| Deadline::now() + SYNC_INTERVAL);
+                self.flush_at
+                    .get_or_insert_with(|| Deadline::now() + UNFLUSHED_MAX_AGE);
                 self.status.sequence = record.sequence;
                 match record.data {
                     RecordData::Exit { exit_code } => {
@@ -314,7 +315,7 @@ impl Owner {
     async fn run(&mut self) -> Result<()> {
         loop {
             let next_output = self.next_output;
-            let sync_at = self.sync_at;
+            let flush_at = self.flush_at;
             tokio::select! {
                 capture = self.pty.capture.recv(), if self.pending.is_none() && !self.eof => {
                     let target = self.manifest.journal_limit_bytes
@@ -359,11 +360,20 @@ impl Owner {
                 _ = sleep_until(next_output), if self.output.is_some() && self.pending.is_none() => {
                     self.flush_output().await?;
                 }
-                _ = sleep_until(sync_at.unwrap_or(next_output)), if sync_at.is_some() => {
-                    self.sync_at = None;
+                _ = sleep_until(flush_at.unwrap_or(next_output)), if flush_at.is_some() => {
+                    self.flush_at = None;
                     let storage = self.storage.clone();
-                    if let Err(error) = self.wait_storage(storage.sync()).await {
-                        crate::diagnostics::report(format!("Cannot sync terminal journal: {error:#}"));
+                    let age = UNFLUSHED_MAX_AGE.as_millis() as u64;
+                    match self.wait_storage(storage.flush(now().saturating_sub(age))).await {
+                        Ok(oldest) => {
+                            self.flush_at = oldest.map(|at| {
+                                Deadline::now() + Duration::from_millis((at + age).saturating_sub(now()))
+                            });
+                        }
+                        Err(error) => {
+                            crate::diagnostics::report(format!("Cannot flush terminal journal: {error:#}"));
+                            self.flush_at = Some(Deadline::now() + UNFLUSHED_MAX_AGE);
+                        }
                     }
                 }
                 exit = &mut self.pty.exit, if !self.exited => {
@@ -478,6 +488,10 @@ impl Owner {
                 self.publish(true);
             }
             Command::Marker { data } => self.record_control(RecordData::Marker { data }).await?,
+            Command::Rebase { sequence } => {
+                let storage = self.storage.clone();
+                self.wait_storage(storage.rebase(sequence)).await?;
+            }
             Command::Metadata { metadata } => {
                 let mut updated = self.manifest.clone();
                 updated.metadata = metadata;

@@ -167,7 +167,7 @@ pub fn recover(directory: &Path, manifest: &Manifest) -> Result<()> {
                 "Session admission has no command identity or final status; retaining evidence",
             )?;
             Status {
-                version: 1,
+                version: 2,
                 owner_pid: lease.admission.owner_pid,
                 pid: command.pid,
                 process: manifest.argv[0].clone(),

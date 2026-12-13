@@ -117,7 +117,7 @@ os.execv(${JSON.stringify(launch.executable)}, ${JSON.stringify([launch.executab
   session.onData((data) => {
     output += data
   })
-  await session.connect()
+  await session.connect(0)
   await session.ready
   await session.activate()
 
@@ -288,7 +288,7 @@ describe('Rust keeper with the production TypeScript client and journal', () => 
          const Journal = Object.values(module).find(value => typeof value === 'function' && typeof value.readRetained === 'function');
          let count = 0;
          await (async () => {
-           for await (const record of Journal.readRetained(process.argv[2])) {
+           for await (const record of Journal.readRetained(process.argv[2], 0)) {
              if (record.sequence !== 1 || record.data !== 'committed🌲') throw Error('Wrong committed prefix');
              count++;
            }
@@ -335,7 +335,7 @@ describe('Rust keeper with the production TypeScript client and journal', () => 
           `const module = await import(process.argv[1]);
          const Journal = Object.values(module).find(value => typeof value === 'function' && typeof value.readRetained === 'function');
          await (async () => {
-           for await (const record of Journal.readRetained(process.argv[2])) throw Error('FIFO content was read');
+           for await (const record of Journal.readRetained(process.argv[2], 0)) throw Error('FIFO content was read');
            throw Error('FIFO was accepted');
          })().catch(error => {
            if (!/not a regular file/.test(error.message)) throw error;
@@ -467,7 +467,7 @@ os._exit(7)
             output += data
           })
 
-          const failure = await candidate.connect().then(
+          const failure = await candidate.connect(0).then(
             () => null,
             (cause: unknown) => cause
           )
@@ -498,7 +498,8 @@ os._exit(7)
         const records = []
 
         for await (const record of SessionJournal.readRetained(
-          value.directory
+          value.directory,
+          0
         )) {
           records.push(record)
         }
@@ -745,13 +746,17 @@ os._exit(7)
     ).toBe(true)
     const retained = []
 
-    for await (const record of SessionJournal.readRetained(value.directory)) {
+    for await (const record of SessionJournal.readRetained(
+      value.directory,
+      0
+    )) {
       if (record.type === 'marker') {
         retained.push(record.data)
       }
     }
 
-    expect(retained).toEqual(expected)
+    expect(retained.length).toBeGreaterThan(0)
+    expect(retained).toEqual(expected.slice(0, retained.length))
     value.session.dispose()
     await new Promise((resolve) => setTimeout(resolve, 100))
     const resumed = await PersistentSession.open(value.directory)
@@ -759,7 +764,7 @@ os._exit(7)
     const replay: string[] = []
     resumed.onMarker((data) => replay.push(data))
     expect(resumed.manifest.metadata).toBe(expected.at(-1))
-    await resumed.connect()
+    await resumed.connect(0)
     await resumed.ready
     expect(replay).toEqual(expected)
     await resumed.activate()
@@ -852,7 +857,7 @@ os._exit(7)
     reconnect.onMarker((data) => {
       markers.push(data)
     })
-    await reconnect.connect()
+    await reconnect.connect(0)
     await reconnect.ready
     await reconnect.activate()
     await reconnect.recordMarker('after-rejection')
@@ -972,7 +977,7 @@ os._exit(7)
     })
     reconnect.onMarker((data) => replayMarkers.push(data))
     reconnect.onResize((cols, rows) => replaySizes.push([cols, rows]))
-    await reconnect.connect()
+    await reconnect.connect(0)
     await reconnect.ready
     expect(replay.slice(0, value.output().length)).toBe(value.output())
     expect(replay.slice(value.output().length)).toMatch(/^(?:TICK\r\n)+$/)
@@ -1011,7 +1016,10 @@ os._exit(7)
     ).toMatchObject({ status: { processedSequence: fence } })
     const records = []
 
-    for await (const record of SessionJournal.readRetained(value.directory)) {
+    for await (const record of SessionJournal.readRetained(
+      value.directory,
+      0
+    )) {
       records.push(record)
     }
 
@@ -1068,7 +1076,10 @@ os._exit(7)
     await until(() => value.session.exitCode === 0)
     const records = []
 
-    for await (const record of SessionJournal.readRetained(value.directory)) {
+    for await (const record of SessionJournal.readRetained(
+      value.directory,
+      0
+    )) {
       records.push(record)
     }
 
@@ -1525,7 +1536,7 @@ os._exit(7)
     resumed.onData((data) => {
       output += data
     })
-    await resumed.connect()
+    await resumed.connect(0)
     await resumed.ready
     await resumed.activate()
     await until(async () => {
@@ -1539,7 +1550,10 @@ os._exit(7)
     })
     const records = []
 
-    for await (const record of SessionJournal.readRetained(value.directory)) {
+    for await (const record of SessionJournal.readRetained(
+      value.directory,
+      0
+    )) {
       records.push(record)
     }
 
@@ -1587,7 +1601,7 @@ os._exit(7)
     resumed.onData((data) => {
       output += data
     })
-    await resumed.connect()
+    await resumed.connect(0)
     await resumed.ready
     await resumed.activate()
     expect(sizes).toEqual([[101, 37]])
@@ -1698,7 +1712,7 @@ os._exit(7)
       resumed.onData((data) => {
         output += data
       })
-      await resumed.connect()
+      await resumed.connect(0)
       await resumed.ready
       await resumed.activate()
       await until(() => resumed.exitCode === 7)
@@ -1708,7 +1722,10 @@ os._exit(7)
       )
       const records = []
 
-      for await (const record of SessionJournal.readRetained(value.directory)) {
+      for await (const record of SessionJournal.readRetained(
+        value.directory,
+        0
+      )) {
         records.push(record)
       }
 
@@ -1949,7 +1966,7 @@ os._exit(7)
       const resumed = await PersistentSession.open(value.directory)
       sessions.push(resumed)
       expect(resumed.manifest.token).toBe(value.session.manifest.token)
-      await resumed.connect()
+      await resumed.connect(0)
       await resumed.ready
       await resumed.activate()
       await resumed.setMetadata('{"retry":true}')
@@ -2012,7 +2029,8 @@ os._exit(7)
         const records = []
 
         for await (const record of SessionJournal.readRetained(
-          value.directory
+          value.directory,
+          0
         )) {
           records.push(record)
         }
@@ -2035,7 +2053,7 @@ os._exit(7)
       resumed.onData((data) => {
         output += data
       })
-      await resumed.connect()
+      await resumed.connect(0)
       await resumed.ready
       await resumed.activate()
       await until(() => resumed.exitCode === 0)
@@ -2092,7 +2110,10 @@ os._exit(7)
       })
       const records = []
 
-      for await (const record of SessionJournal.readRetained(value.directory)) {
+      for await (const record of SessionJournal.readRetained(
+        value.directory,
+        0
+      )) {
         records.push(record)
       }
 
@@ -2350,7 +2371,7 @@ os._exit(7)
       resumed.onData((data) => {
         output += data
       })
-      await resumed.connect()
+      await resumed.connect(0)
       await resumed.ready
       await resumed.activate()
       await until(() => resumed.exitCode === 7)
@@ -2360,7 +2381,10 @@ os._exit(7)
       )
       const records = []
 
-      for await (const record of SessionJournal.readRetained(value.directory)) {
+      for await (const record of SessionJournal.readRetained(
+        value.directory,
+        0
+      )) {
         records.push(record)
       }
 

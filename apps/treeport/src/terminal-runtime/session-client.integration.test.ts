@@ -74,7 +74,7 @@ async function fixture(argv: string[]) {
   session.onData((data) => {
     output += data
   })
-  await session.connect()
+  await session.connect(0)
   await session.ready
   await session.activate()
 
@@ -186,7 +186,7 @@ process.exit(result.status ?? 1)
     ).rejects.toThrow('already admitted')
     const archive = await PersistentSession.open(value.directory)
     handles.push(archive)
-    await archive.connect()
+    await archive.connect(0)
     await archive.ready
     await withSessionRecovery(value.directory, async () => {
       await expect(archive.terminate()).rejects.toThrow('ownership is held')
@@ -277,7 +277,7 @@ process.exit(result.status ?? 1)
     )
     const archive = await PersistentSession.open(value.directory)
     handles.push(archive)
-    await archive.connect()
+    await archive.connect(0)
     await archive.ready
     expect(archive.archived).toBe(true)
     await expect(archive.terminate()).rejects.toThrow()

@@ -8,6 +8,7 @@ use std::{
     },
     path::PathBuf,
 };
+use tokio::signal::unix::{signal, SignalKind};
 use treeport_session_keeper::{
     journal::{atomic_json, open_regular, Journal},
     lease::{self, SessionLease},
@@ -139,7 +140,7 @@ fn main() -> Result<()> {
                     &directory,
                     "status.json",
                     &Status {
-                        version: 1,
+                        version: 2,
                         owner_pid: std::process::id(),
                         pid: 0,
                         process: manifest.argv[0].clone(),
@@ -158,8 +159,16 @@ fn main() -> Result<()> {
             }
         };
         let token = manifest.token.clone();
-        let owner = Handle::start(manifest, pty, storage);
-        let result = server::serve(listener, token, owner).await;
+        let owner = Handle::start(manifest, pty, storage.clone());
+        let mut terminate = signal(SignalKind::terminate())?;
+        let mut hangup = signal(SignalKind::hangup())?;
+        let result = tokio::select! {
+            result = server::serve(listener, token, owner) => result,
+            // Logout and shutdown stop the keeper without a session close; keep
+            // the output that exists only in memory for the next start.
+            _ = terminate.recv() => storage.flush(u64::MAX).await.map(drop),
+            _ = hangup.recv() => storage.flush(u64::MAX).await.map(drop),
+        };
         drop(lease);
         result
     });

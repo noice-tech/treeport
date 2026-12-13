@@ -271,7 +271,7 @@ async function startPersistentSession(
     metadata: '{}'
   })
 
-  await session.connect()
+  await session.connect(0)
   await session.ready
   await session.activate()
 

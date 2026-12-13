@@ -3,6 +3,7 @@ import type { FileHandle } from 'node:fs/promises'
 import path from 'node:path'
 import { createGunzip } from 'node:zlib'
 import type { Readable } from 'node:stream'
+import { z } from 'zod'
 import {
   SESSION_MAX_FRAME_BYTES,
   sessionRecordSchema,
@@ -10,6 +11,18 @@ import {
 } from './session-protocol.ts'
 
 const MAX_RETAINED_ENTRIES = 65536
+const SCREEN_FILE = 'screen.bin'
+
+const screenHeaderSchema = z.object({
+  version: z.literal(1),
+  sequence: z.int().nonnegative()
+})
+
+export interface SessionScreen {
+  readonly sequence: number
+  readonly state: unknown
+  readonly data: Uint8Array
+}
 
 interface JournalSource {
   path: string
@@ -60,9 +73,10 @@ async function* readJsonlLines(
 }
 
 async function* readRecords(
-  sources: readonly JournalSource[]
+  sources: readonly JournalSource[],
+  after: number
 ): AsyncGenerator<SessionRecord> {
-  let sequence = 0
+  let sequence = after
 
   for (const source of sources) {
     let handle: FileHandle | null = null
@@ -155,7 +169,10 @@ async function* readRecords(
 }
 
 export class SessionJournal {
-  static async *readRetained(directory: string): AsyncGenerator<SessionRecord> {
+  static async *readRetained(
+    directory: string,
+    after: number
+  ): AsyncGenerator<SessionRecord> {
     // EXTERNAL: readdir materializes the entire directory before a caller can enforce a budget.
     const names: string[] = []
     let entries = 0
@@ -174,17 +191,86 @@ export class SessionJournal {
     // EXTERNAL: Dir's async iterator closes its descriptor on success and on rejection.
     names.sort()
 
-    yield* readRecords([
-      ...names.map((name) => ({
-        path: path.join(directory, name),
-        compressed: true,
-        retainedTail: false
-      })),
-      {
-        path: path.join(directory, 'journal.jsonl'),
-        compressed: false,
-        retainedTail: true
-      }
-    ])
+    yield* readRecords(
+      [
+        ...names.map((name) => ({
+          path: path.join(directory, name),
+          compressed: true,
+          retainedTail: false
+        })),
+        {
+          path: path.join(directory, 'journal.jsonl'),
+          compressed: false,
+          retainedTail: true
+        }
+      ],
+      after
+    )
+  }
+
+  static async readScreen(directory: string): Promise<SessionScreen | null> {
+    const contents = await fs.promises
+      .readFile(path.join(directory, SCREEN_FILE))
+      .catch((error: NodeJS.ErrnoException) => {
+        if (error.code === 'ENOENT') {
+          return null
+        }
+
+        throw error
+      })
+
+    if (contents === null) {
+      return null
+    }
+
+    const headerEnd = contents.indexOf(0x0a)
+    const stateEnd = contents.indexOf(0x0a, headerEnd + 1)
+
+    if (headerEnd === -1 || stateEnd === -1) {
+      throw new Error('Terminal screen snapshot is incomplete')
+    }
+
+    const header = screenHeaderSchema.parse(
+      JSON.parse(contents.subarray(0, headerEnd).toString('utf8'))
+    )
+
+    return {
+      sequence: header.sequence,
+      state: JSON.parse(
+        contents.subarray(headerEnd + 1, stateEnd).toString('utf8')
+      ),
+      data: contents.subarray(stateEnd + 1)
+    }
+  }
+
+  static async writeScreen(
+    directory: string,
+    screen: SessionScreen
+  ): Promise<void> {
+    const target = path.join(directory, SCREEN_FILE)
+    const file = await fs.promises.open(`${target}.tmp`, 'w', 0o600)
+
+    try {
+      await file.writeFile(
+        Buffer.concat([
+          Buffer.from(
+            `${JSON.stringify({ version: 1, sequence: screen.sequence })}\n${JSON.stringify(screen.state)}\n`
+          ),
+          screen.data
+        ])
+      )
+      await file.sync()
+    } finally {
+      await file.close()
+    }
+
+    await fs.promises.rename(`${target}.tmp`, target)
+    const parent = await fs.promises.open(directory, 'r')
+
+    try {
+      await parent.sync()
+    } finally {
+      await parent.close()
+    }
   }
 }

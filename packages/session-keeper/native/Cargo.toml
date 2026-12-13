@@ -22,7 +22,8 @@ tokio = { version = "1", features = [
   "time",
   "io-util",
   "macros",
-  "process"
+  "process",
+  "signal"
 ] }
 
 [dev-dependencies]
