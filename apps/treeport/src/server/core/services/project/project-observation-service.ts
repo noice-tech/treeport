@@ -7,7 +7,10 @@ import * as Cause from 'effect/Cause'
 import * as Effect from 'effect/Effect'
 import { projects, worktrees } from '../../database-schema.ts'
 import { DomainError } from '../../domain.ts'
-import { WorktreeReconciliation } from '../domain-services.ts'
+import {
+  ProjectRegistrationOperations,
+  WorktreeReconciliation
+} from '../domain-services.ts'
 import {
   type ApplicationServices,
   ProjectObservations,
@@ -27,10 +30,44 @@ export class ProjectObservationService {
 
     return Effect.gen(function* () {
       const database = yield* DatabasePort
+      const git = yield* GitPort
       const folderIdentities = yield* ProjectFolderIdentities
       const projectObservations = yield* ProjectObservations
       const projectStore = yield* ProjectStore
       const worktreeMutations = yield* WorktreeMutations
+
+      const folderBecameRepositoryRoot =
+        project.kind === 'folder' &&
+        !project.isHome &&
+        (yield* projectStore.projectOpenState(project.id)) === true &&
+        (yield* Effect.promise(() =>
+          fs.stat(path.join(project.rootPath, '.git')).then(
+            () => true,
+            () => false
+          )
+        )) &&
+        (yield* git
+          .findProjectRepositoryRoot(project.rootPath)
+          .pipe(Effect.orElseSucceed(() => null))) === project.rootPath
+
+      if (folderBecameRepositoryRoot) {
+        const registration = yield* ProjectRegistrationOperations
+
+        const converted = yield* registration
+          .registerProject(project.rootPath)
+          .pipe(
+            Effect.as(true),
+            Effect.catchAll((error) =>
+              Effect.logWarning(
+                `Folder project ${project.name} became a Git repository but could not be converted: ${error.message}`
+              ).pipe(Effect.as(false))
+            )
+          )
+
+        if (converted) {
+          return yield* projectStore.getProject(project.id)
+        }
+      }
 
       const observation =
         project.kind === 'repository'
