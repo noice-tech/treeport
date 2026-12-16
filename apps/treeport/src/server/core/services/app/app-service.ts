@@ -255,7 +255,8 @@ export class AppService {
 
   createBrowserApp(
     worktreeId: string,
-    requestedUrl?: string
+    requestedUrl?: string,
+    parentTerminalId: string | null = null
   ): AppEffect<BrowserApp> {
     const requireAvailableWorktree = this.requireBrowserWorktree.bind(this)
 
@@ -291,6 +292,7 @@ export class AppService {
         title:
           url === 'about:blank' ? 'Browser' : new URL(url).host || 'Browser',
         url,
+        parentTerminalId,
         createdAt: timestamp,
         updatedAt: timestamp
       }
@@ -302,6 +304,7 @@ export class AppService {
             worktreeId: app.worktreeId,
             title: app.title,
             url: app.url,
+            parentTerminalId: app.parentTerminalId,
             createdAt: app.createdAt,
             updatedAt: app.updatedAt
           })
@@ -332,6 +335,7 @@ export class AppService {
       const events = yield* EventBusPort
       const terminals = yield* TerminalOperations
       let targetWorktreeId = worktreeId
+      let parentTerminalId = sourceTerminalId
 
       if (sourceTerminalId) {
         const terminal = yield* terminals
@@ -365,6 +369,7 @@ export class AppService {
         }
 
         targetWorktreeId ??= sourceApp.worktreeId
+        parentTerminalId ??= sourceApp.parentTerminalId
       }
 
       if (!targetWorktreeId) {
@@ -416,9 +421,11 @@ export class AppService {
 
       const app =
         existingApp ??
-        (yield* createBrowserApp(targetWorktreeId, requestedUrl).pipe(
-          Effect.withSpan('treeport.browser.open.create_app')
-        ))
+        (yield* createBrowserApp(
+          targetWorktreeId,
+          requestedUrl,
+          parentTerminalId
+        ).pipe(Effect.withSpan('treeport.browser.open.create_app')))
 
       yield* Effect.annotateCurrentSpan({
         'treeport.app.id': app.id,
@@ -1464,6 +1471,7 @@ function mapBrowserApp(row: typeof browserApps.$inferSelect): BrowserApp {
     worktreeId: row.worktreeId,
     title: row.title,
     url: row.url,
+    parentTerminalId: row.parentTerminalId,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt
   }

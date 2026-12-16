@@ -634,10 +634,13 @@ export function WorkspaceTree({
       const rootGroups: string[][] = []
 
       for (const groupIds of groups) {
-        const singleTerminal =
-          groupIds.length === 1 ? terminalsById.get(groupIds[0]!) : undefined
+        const singleItemId = groupIds.length === 1 ? groupIds[0]! : null
+        const singleApp = singleItemId ? appsById.get(singleItemId) : undefined
 
-        const parentId = singleTerminal?.parentTerminalId ?? null
+        const parentId = singleItemId
+          ? (terminalsById.get(singleItemId)?.parentTerminalId ??
+            (singleApp?.kind === 'browser' ? singleApp.parentTerminalId : null))
+          : null
 
         if (
           parentId &&

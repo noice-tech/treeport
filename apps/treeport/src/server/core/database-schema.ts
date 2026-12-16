@@ -158,6 +158,7 @@ export const browserApps = sqliteTable(
       .references(() => worktrees.id, { onDelete: 'cascade' }),
     title: text().notNull(),
     url: text().notNull(),
+    parentTerminalId: text('parent_terminal_id'),
     createdAt: text('created_at').notNull(),
     updatedAt: text('updated_at').notNull()
   },

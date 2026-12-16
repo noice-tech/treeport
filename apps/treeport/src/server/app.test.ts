@@ -307,6 +307,7 @@ function fixture(webDist = '/missing') {
         worktreeId,
         title: url ? 'example.com' : 'Browser',
         url: url ?? 'about:blank',
+        parentTerminalId: null,
         createdAt: '2026-01-01',
         updatedAt: '2026-01-01'
       }
@@ -319,6 +320,7 @@ function fixture(webDist = '/missing') {
           worktreeId: 'wt_1',
           title: 'example.com',
           url,
+          parentTerminalId: 'term_1',
           createdAt: '2026-01-01',
           updatedAt: '2026-01-01'
         }
@@ -331,6 +333,7 @@ function fixture(webDist = '/missing') {
         worktreeId: 'wt_1',
         title: 'popup.example.com',
         url,
+        parentTerminalId: null,
         createdAt: '2026-01-01',
         updatedAt: '2026-01-01'
       }
@@ -341,6 +344,7 @@ function fixture(webDist = '/missing') {
         kind: 'browser',
         worktreeId: 'wt_1',
         ...state,
+        parentTerminalId: null,
         createdAt: '2026-01-01',
         updatedAt: '2026-01-02'
       })

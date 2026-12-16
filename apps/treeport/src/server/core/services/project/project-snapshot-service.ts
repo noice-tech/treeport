@@ -691,6 +691,7 @@ function mapBrowserApp(row: typeof browserApps.$inferSelect): BrowserApp {
     worktreeId: row.worktreeId,
     title: row.title,
     url: row.url,
+    parentTerminalId: row.parentTerminalId,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt
   }

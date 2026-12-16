@@ -190,6 +190,13 @@
       "when": 1794654500723,
       "tag": "0026_drop_project_color",
       "breakpoints": true
+    },
+    {
+      "idx": 27,
+      "version": "6",
+      "when": 1797416028540,
+      "tag": "0027_browser_app_parent",
+      "breakpoints": true
     }
   ]
 }

@@ -852,6 +852,7 @@ export const browserAppSchema = Schema.mutable(
     worktreeId: Schema.String,
     title: Schema.String,
     url: Schema.Union(Schema.Literal('about:blank'), browserObservedUrlSchema),
+    parentTerminalId: Schema.NullOr(Schema.String),
     createdAt: Schema.String,
     updatedAt: Schema.String
   })

@@ -247,6 +247,7 @@ function fixture(
     worktreeId: 'worktree',
     title: options.appTitle ?? 'Browser',
     url: options.appUrl ?? 'about:blank',
+    parentTerminalId: null,
     createdAt: '2026-01-01T00:00:00.000Z',
     updatedAt: '2026-01-01T00:00:00.000Z'
   }
