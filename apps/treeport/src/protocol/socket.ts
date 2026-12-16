@@ -79,6 +79,7 @@ const browserAppSnapshotSchema = Schema.Struct({
   worktreeId: identifierSchema,
   title: Schema.String.pipe(Schema.minLength(1), Schema.maxLength(256)),
   url: Schema.Union(Schema.Literal('about:blank'), browserObservedUrlSchema),
+  parentTerminalId: Schema.NullOr(Schema.String),
   createdAt: Schema.String,
   updatedAt: Schema.String
 })

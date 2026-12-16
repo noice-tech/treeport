@@ -1,0 +1,1 @@
+ALTER TABLE `browser_apps` ADD `parent_terminal_id` text;
